@@ -47,6 +47,8 @@ export const cloud = {
   droplets: [] as Array<FakeDroplet>,
   firewalls: [] as Array<FakeFirewall>,
   tags: [] as Array<string>,
+  /** The one refresh token DigitalOcean would take now. */
+  refreshToken: REFRESH_TOKEN,
   shares: [] as Array<FakeShare>,
   revoked: [] as Array<string>,
   /** Part of a "METHOD path" whose calls are answered with an error. */
@@ -63,7 +65,7 @@ export const otherTeamCloud = { droplets: [] as Array<FakeDroplet>, firewalls: [
 
 export function resetCloud(): void {
   Object.assign(otherTeamCloud, { droplets: [], firewalls: [], shares: [], tags: [] });
-  Object.assign(cloud, { droplets: [], firewalls: [], tags: [], shares: [], revoked: [], failing: undefined, failingSecret: undefined, writes: [], nextId: 1000 });
+  Object.assign(cloud, { droplets: [], firewalls: [], tags: [], refreshToken: REFRESH_TOKEN, shares: [], revoked: [], failing: undefined, failingSecret: undefined, writes: [], nextId: 1000 });
 }
 
 const SIZES = [
@@ -112,6 +114,13 @@ async function api(request: Request, path: string): Promise<Response> {
     const body: any = await request.json();
     team.tags.push(body.name);
     return Response.json({ tag: { name: body.name } }, { status: 201 });
+  }
+  const tagPath = path.match(/^\/v2\/tags\/([^/]+)$/);
+  if (tagPath !== null && method === "DELETE") {
+    const name = decodeURIComponent(tagPath[1]!);
+    if (!team.tags.includes(name)) return Response.json({ message: "not found" }, { status: 404 });
+    team.tags = team.tags.filter((tag) => tag !== name);
+    return new Response(null, { status: 204 });
   }
   if (call === "POST /v2/firewalls") {
     const body: any = await request.json();
@@ -169,7 +178,10 @@ async function oauth(request: Request, path: string): Promise<Response> {
       return Response.json({ error: "invalid_grant", error_description: LEAK }, { status: 400 });
     }
     if (form.get("grant_type") === "refresh_token") {
-      return form.get("refresh_token") === REFRESH_TOKEN ? Response.json(tokens) : Response.json({ error: "invalid_grant" }, { status: 400 });
+      // DigitalOcean takes a refresh token once: each refresh answers a new one, and only the newest works.
+      if (form.get("refresh_token") !== cloud.refreshToken) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      cloud.refreshToken = `${REFRESH_TOKEN}-${cloud.nextId++}`;
+      return Response.json({ ...tokens, refresh_token: cloud.refreshToken });
     }
   }
   if (path === "/oauth/revoke") { cloud.revoked.push(form.get("token") ?? ""); return new Response(null, { status: 200 }); }

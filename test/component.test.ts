@@ -143,6 +143,19 @@ describe("a connection 0.2.0 sealed, whose credential has no team id", () => {
     expect(cloud.droplets).toEqual([]);
   });
 
+  test("keeps the rotated refresh token sealed when the team lookup after the refresh fails, and learns the team later", async () => {
+    const legacy = await storeLegacy(Date.now() - 1);
+    cloud.failing = "GET /v2/account";
+    expect(await action("workers:create", { connection: legacy, caller: legacyCaller, spec: SPEC })).toMatchObject({ status: "refused" });
+    const { credential: afterFailure } = await sealedBlob(legacy);
+    expect(afterFailure.refreshToken).toBe(cloud.refreshToken);
+    expect(afterFailure.refreshToken).not.toBe(REFRESH_TOKEN);
+    expect(afterFailure.account).toBeUndefined();
+    cloud.failing = undefined;
+    expect(await action("workers:create", { connection: legacy, caller: legacyCaller, spec: SPEC })).toMatchObject({ status: "ready" });
+    expect((await workerRecords()).find(({ organization }) => organization === LEGACY_ORGANIZATION)).toMatchObject({ account: "team-uuid" });
+  });
+
   test("seals the team id in on its next refresh, and its tokens stay sealed", async () => {
     const legacy = await storeLegacy(Date.now() - 1);
     expect(await action("workers:create", { connection: legacy, caller: legacyCaller, spec: SPEC })).toMatchObject({ status: "ready" });
@@ -289,6 +302,8 @@ describe("starting a worker", () => {
     cloud.failing = "POST /v2/droplets";
     const answer = await create();
     expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining(`HTTP 500: ${LEAK}`) });
+    expect((await workerRecords())[0]!.failure).toContain(`HTTP 500: ${LEAK}`);
+    expect(cloud.tags).toEqual([]);
     expect(cloud.firewalls).toEqual([]);
     expect(cloud.droplets).toEqual([]);
     const [record] = await workerRecords();
@@ -364,11 +379,13 @@ describe("a worker past its deadline", () => {
   test("is ended timedOut and its machine removed by the removal scheduled when it started", async () => {
     await allow([RUN]);
     await create();
+    expect(cloud.tags).toHaveLength(1);
     const [record] = await workerRecords();
     await t.run((ctx) => ctx.db.patch(record!._id, { deadline: Date.now() - 1 }));
     await action("records:removeMachine", { tag: record!.tag });
     expect(cloud.droplets).toEqual([]);
     expect(cloud.firewalls).toEqual([]);
+    expect(cloud.tags).toEqual([]);
     expect(await get()).toMatchObject({ resource: { state: "timedOut", exitCode: null } });
   });
 

@@ -78,17 +78,19 @@ const volumeOf = (share: Share, id: string): VolumeResource => {
  * Removes a worker's droplets and firewall, whatever is recorded of them: its recorded ids, and anything carrying its
  * own tag (a droplet created just before its id could be recorded). Done once DigitalOcean answers that they are gone.
  */
-function* removeMachine(input: { readonly ctx: SystemCtx; readonly token: string; readonly record: Doc<"workers"> }) {
-  const { ctx, token, record } = input;
+function* removeMachine(input: { readonly ctx: SystemCtx; readonly token: string; readonly record: Doc<"workers">; readonly failure?: string }) {
+  const { ctx, token, record, failure } = input;
   const api = yield* DigitalOceanApi;
   const tagged = yield* api.dropletsTagged({ token, tag: record.tag });
   const droplets = new Set([...(record.dropletId === null ? [] : [record.dropletId]), ...tagged.map(({ id }) => id)]);
   for (const id of droplets) yield* api.deleteDroplet({ token, id });
   const firewalls = (yield* api.firewalls(token)).filter(({ id, name }) => id === record.firewallId || name === record.tag);
   for (const { id } of firewalls) yield* api.deleteFirewall({ token, id });
+  // The worker's own tag, made for its firewall, goes once nothing carries it.
+  yield* api.deleteTag({ token, name: record.tag });
   const now = Date.now();
   if (!hasEnded(record.state)) {
-    yield* run(() => ctx.runMutation(records.end, { tag: record.tag, state: now >= record.deadline ? "timedOut" : "failed", exitCode: null, now }));
+    yield* run(() => ctx.runMutation(records.end, { tag: record.tag, state: now >= record.deadline ? "timedOut" : "failed", exitCode: null, now, ...(failure === undefined ? {} : { failure }) }));
   }
   yield* run(() => ctx.runMutation(records.machineRemoved, { tag: record.tag, now }));
 }
@@ -211,7 +213,7 @@ function* createWorker(input: { readonly ctx: SystemCtx; readonly credential: Di
   }), Effect.result);
   const record = yield* run(() => ctx.runQuery(records.find, { organization, worker }));
   if (Result.isFailure(started)) {
-    if (record !== null) yield* removeMachine({ ctx, token, record });
+    if (record !== null) yield* removeMachine({ ctx, token, record, failure: started.failure.message });
     return refused(`the worker couldn't be started: ${started.failure.message}`);
   }
   return { status: "ready" as const, resource: yield* workerOf({ ctx, token, record: record! }) };
@@ -271,8 +273,11 @@ export function digitalOceanSystem(input: {
       const credential = credentialOfBlob(blob);
       if (Option.isNone(credential)) return yield* Effect.fail(new SignInFailed({ code: "malformed" }));
       const tokens = yield* (yield* DigitalOceanSignIn).refresh({ clientId: credential.value.clientId, refreshToken: credential.value.refreshToken });
-      // A credential sealed by 0.2.0 has no team id: the refreshed token learns it, and it is sealed in from now on.
-      const withTeam = yield* teamOf({ ...credential.value, ...tokens });
+      // A credential sealed by 0.2.0 has no team id: the refreshed token learns it, and it is sealed in from now on. If
+      // that lookup fails, the rotated tokens are sealed anyway (the old refresh token no longer works), and the next
+      // worker call learns the team.
+      const renewed = { ...credential.value, ...tokens };
+      const withTeam = yield* pipe(Effect.gen(() => teamOf(renewed)), Effect.orElseSucceed(() => renewed));
       return credentialOf(withTeam, tokens);
     }),
     // A task's machine gets nothing of the account: its one-time report secret is all it holds.

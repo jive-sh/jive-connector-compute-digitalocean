@@ -74,11 +74,11 @@ export const attachMachine = internalMutation({
 
 /** Ends a worker that hasn't ended; an ended one keeps how it ended. */
 export const end = internalMutation({
-  args: { tag: v.string(), state: workerState, exitCode: v.union(v.number(), v.null()), now: v.number() },
-  handler: async (ctx, { tag, state, exitCode, now }) => {
+  args: { tag: v.string(), state: workerState, exitCode: v.union(v.number(), v.null()), now: v.number(), failure: v.optional(v.string()) },
+  handler: async (ctx, { tag, state, exitCode, now, failure }) => {
     const record = await byTag(ctx, tag);
     if (record === null || hasEnded(record.state)) return;
-    await ctx.db.patch(record._id, { state, exitCode, endedAt: now, reportSecretHash: null });
+    await ctx.db.patch(record._id, { state, exitCode, endedAt: now, reportSecretHash: null, ...(failure === undefined ? {} : { failure }) });
   },
 });
 

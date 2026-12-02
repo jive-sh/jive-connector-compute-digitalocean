@@ -152,6 +152,10 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
     yield* this.required({ token, purpose: `create the tag "${name}"`, request: this.post("/tags", { name }), schema: Ignored });
   }
 
+  *deleteTag({ token, name }: { readonly token: string; readonly name: string }) {
+    yield* this.deleted({ token, purpose: `delete the tag "${name}"`, request: this.delete(`/tags/${encodeURIComponent(name)}`) });
+  }
+
   *firewalls(token: string) {
     const { firewalls } = yield* this.required({ token, purpose: "list firewalls", request: this.get(`/firewalls?per_page=${PER_PAGE}`), schema: FirewallsReply });
     return firewalls.map((f) => ({ id: f.id, name: f.name, dropletIds: f.droplet_ids ?? [] }));

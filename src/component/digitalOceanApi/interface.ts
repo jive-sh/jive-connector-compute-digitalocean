@@ -100,6 +100,8 @@ export interface IDigitalOceanApi {
   deleteFirewall(input: { readonly token: string; readonly id: string }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
   /** Makes a tag. A firewall can only name a tag that exists, and a worker's own tag is new. */
   createTag(input: { readonly token: string; readonly name: string }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
+  /** Deletes a tag; one already gone counts as done. */
+  deleteTag(input: { readonly token: string; readonly name: string }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
   createShare(input: { readonly token: string; readonly name: string; readonly region: string; readonly sizeGib: number; readonly vpcIds: ReadonlyArray<string> }): Effect.fn.Return<Share, DigitalOceanRequestFailed>;
   getShare(input: { readonly token: string; readonly id: string; readonly region: string }): Effect.fn.Return<Option.Option<Share>, DigitalOceanRequestFailed>;
   shares(input: { readonly token: string; readonly region: Option.Option<string> }): Effect.fn.Return<ReadonlyArray<Share>, DigitalOceanRequestFailed>;

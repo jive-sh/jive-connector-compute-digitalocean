@@ -29,6 +29,8 @@ export default defineSchema({
     deadline: v.number(),
     state: workerState,
     exitCode: v.union(v.number(), v.null()),
+    /** Why a worker that failed to start failed, in DigitalOcean's words where it refused; absent otherwise. */
+    failure: v.optional(v.string()),
     /** The end of the task's output, as a file in the component's storage. */
     output: v.union(v.id("_storage"), v.null()),
     createdAt: v.number(),
