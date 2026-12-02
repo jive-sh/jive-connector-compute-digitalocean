@@ -6,7 +6,7 @@ import type { ConnectorSystem, SystemCtx, SystemFailure } from "jive-abstract-co
 import { compute } from "jive-abstract-connector-compute";
 import type { Doc } from "./_generated/dataModel";
 import { bootScript, refusalOfContainer, type MountedVolume } from "./bootScript";
-import { blobOfCredential, consentOfBlob, credentialOfBlob, type DigitalOceanCredential } from "./credential";
+import { blobOfCredential, consentOfBlob, credentialOfBlob, type DigitalOceanCredential, type SealedCredential } from "./credential";
 import { DigitalOceanApi, DigitalOceanRequestFailed, type Share } from "./digitalOceanApi/interface";
 import { digitalOceanApiLayer } from "./digitalOceanApi/impl";
 import { firewallRules, refusalOfPolicy } from "./network";
@@ -216,13 +216,23 @@ function* createWorker(input: { readonly ctx: SystemCtx; readonly credential: Di
   return { status: "ready" as const, resource: yield* workerOf({ ctx, token, record: record! }) };
 }
 
+/**
+ * The credential with its team: as sealed, or, for one 0.2.0 sealed without it, the team DigitalOcean answers its own
+ * token with, so a worker is only ever kept to the team the token acts as.
+ */
+function* teamOf(sealed: SealedCredential): Effect.fn.Return<DigitalOceanCredential, DigitalOceanRequestFailed, DigitalOceanApi> {
+  if (sealed.account !== undefined) return { ...sealed, account: sealed.account };
+  const account = yield* (yield* DigitalOceanApi).account(sealed.accessToken);
+  return { ...sealed, account: account.teamId };
+}
+
 /** The DigitalOcean system, against its API and OAuth endpoints at the addresses given when a call is made. */
 export function digitalOceanSystem(input: {
   readonly apiUrl: () => string;
   readonly oauthUrl: () => string;
   /** Where a worker's droplet posts its result: the installing app's route to `reports:report`. */
   readonly reportUrl: () => Option.Option<string>;
-}): ConnectorSystem<readonly [typeof compute], DigitalOceanCredential> {
+}): ConnectorSystem<readonly [typeof compute], SealedCredential> {
   const withApi = <A>(body: () => Effect.fn.Return<A, DigitalOceanRequestFailed | SignInFailed, DigitalOceanApi | DigitalOceanSignIn>): Effect.Effect<A, SystemFailure> => Effect.suspend(() => pipe(
     Effect.gen(body),
     Effect.mapError((failure) => failure._tag === "SignInFailed" ? { _tag: "SystemFailure" as const, message: "signing in to DigitalOcean failed", code: failure.code } : systemFailure(failure.message)),
@@ -230,7 +240,7 @@ export function digitalOceanSystem(input: {
     Effect.provide(digitalOceanSignInLayer(input.oauthUrl())),
     Effect.provide(FetchHttpClient.layer),
   ));
-  const credentialOf = (credential: DigitalOceanCredential, tokens: { readonly accessToken: string; readonly refreshToken: string; readonly expiresAt: number }) => ({
+  const credentialOf = (credential: SealedCredential, tokens: { readonly accessToken: string; readonly refreshToken: string; readonly expiresAt: number }) => ({
     blob: blobOfCredential({ ...credential, ...tokens }), expiresAt: tokens.expiresAt, refreshable: true,
   });
   return {
@@ -260,20 +270,26 @@ export function digitalOceanSystem(input: {
       const credential = credentialOfBlob(blob);
       if (Option.isNone(credential)) return yield* Effect.fail(new SignInFailed({ code: "malformed" }));
       const tokens = yield* (yield* DigitalOceanSignIn).refresh({ clientId: credential.value.clientId, refreshToken: credential.value.refreshToken });
-      return credentialOf(credential.value, tokens);
+      // A credential sealed by 0.2.0 has no team id: the refreshed token learns it, and it is sealed in from now on.
+      const withTeam = yield* teamOf({ ...credential.value, ...tokens });
+      return credentialOf(withTeam, tokens);
     }),
     // A task's machine gets nothing of the account: its one-time report secret is all it holds.
     issue: () => Effect.succeed({ status: "unavailable" as const, reason: "a compute connection makes no credential for a job" }),
     resources: {
       worker: {
-        create: ({ token: credential, ctx, caller, spec }) => withApi(() => createWorker({ ctx, credential, caller, spec, reportUrl: input.reportUrl() })),
-        get: ({ token: credential, ctx, caller, id }) => withApi(function* () {
+        create: ({ token: sealed, ctx, caller, spec }) => withApi(function* () {
+          return yield* createWorker({ ctx, credential: yield* teamOf(sealed), caller, spec, reportUrl: input.reportUrl() });
+        }),
+        get: ({ token: sealed, ctx, caller, id }) => withApi(function* () {
+          const credential = yield* teamOf(sealed);
           yield* sweep({ ctx, credential, organization: caller.organization });
           const record = yield* run(() => ctx.runQuery(records.find, { organization: caller.organization, worker: id }));
           if (record === null || record.account !== credential.account) return { status: "missing" as const };
           return { status: "found" as const, resource: yield* workerOf({ ctx, token: credential.accessToken, record }) };
         }),
-        list: ({ token: credential, ctx, caller, parent }) => withApi(function* () {
+        list: ({ token: sealed, ctx, caller, parent }) => withApi(function* () {
+          const credential = yield* teamOf(sealed);
           yield* sweep({ ctx, credential, organization: caller.organization });
           const inPool = yield* run(() => ctx.runQuery(records.inPool, { organization: caller.organization, pool: parent.pool }));
           const workers: Array<WorkerResource> = [];
@@ -281,7 +297,8 @@ export function digitalOceanSystem(input: {
           return workers;
         }),
         update: () => Effect.succeed(refused("a worker's machine is never changed while it runs; start another worker")),
-        remove: ({ token: credential, ctx, caller, id }) => withApi(function* () {
+        remove: ({ token: sealed, ctx, caller, id }) => withApi(function* () {
+          const credential = yield* teamOf(sealed);
           const record = yield* run(() => ctx.runQuery(records.find, { organization: caller.organization, worker: id }));
           if (record === null || record.account !== credential.account) return { status: "missing" as const };
           if (record.machineRemovedAt === null) yield* removeMachine({ ctx, token: credential.accessToken, record });

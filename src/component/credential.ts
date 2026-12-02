@@ -24,12 +24,18 @@ export interface DigitalOceanCredential {
   readonly region: string;
 }
 
+/**
+ * A credential as it is sealed. One sealed by 0.2.0 has no team id; `teamOf` (system.ts) learns it from DigitalOcean with
+ * the credential's own token, and the next refresh seals it in.
+ */
+export type SealedCredential = Omit<DigitalOceanCredential, "account"> & { readonly account?: string };
+
 const Consent = Schema.Struct({
   code: Schema.NonEmptyString, verifier: Schema.NonEmptyString, redirectUri: Schema.NonEmptyString,
   inputs: Schema.Struct({ region: Schema.Literals(NFS_REGIONS) }),
 });
 const Stored = Schema.Struct({
-  accessToken: Schema.NonEmptyString, refreshToken: Schema.NonEmptyString, expiresAt: Schema.Number, clientId: Schema.NonEmptyString, account: Schema.NonEmptyString, region: Schema.NonEmptyString,
+  accessToken: Schema.NonEmptyString, refreshToken: Schema.NonEmptyString, expiresAt: Schema.Number, clientId: Schema.NonEmptyString, account: Schema.optionalKey(Schema.NonEmptyString), region: Schema.NonEmptyString,
 });
 
 const decodeConsent = Schema.decodeUnknownOption(Schema.fromJsonString(Consent));
@@ -37,5 +43,5 @@ const decodeStored = Schema.decodeUnknownOption(Schema.fromJsonString(Stored));
 
 /** The consent a blob holds, or none. It says nothing more: a schema's error would quote the blob. */
 export const consentOfBlob = (blob: string): Option.Option<ConsentBlob> => decodeConsent(blob);
-export const credentialOfBlob = (blob: string): Option.Option<DigitalOceanCredential> => decodeStored(blob);
-export const blobOfCredential = (credential: DigitalOceanCredential): string => JSON.stringify(credential);
+export const credentialOfBlob = (blob: string): Option.Option<SealedCredential> => decodeStored(blob);
+export const blobOfCredential = (credential: SealedCredential): string => JSON.stringify(credential);

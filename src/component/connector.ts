@@ -1,7 +1,7 @@
 import { Option } from "effect";
 import { defineConnector } from "jive-abstract-connector";
 import { compute } from "jive-abstract-connector-compute";
-import type { DigitalOceanCredential } from "./credential";
+import type { SealedCredential } from "./credential";
 import { DIGITALOCEAN_API_URL } from "./digitalOceanApi/impl";
 import { DIGITALOCEAN_OAUTH_URL } from "./signIn/impl";
 import { digitalOceanSystem } from "./system";
@@ -14,7 +14,7 @@ function checkedUrl(name: string, fallback: string): string {
 }
 
 /** The system's code is in system.ts; the functions are in connection.ts and one file per resource type. */
-export const connector: ReturnType<typeof defineConnector<readonly [typeof compute], DigitalOceanCredential>> = defineConnector({
+export const connector: ReturnType<typeof defineConnector<readonly [typeof compute], SealedCredential>> = defineConnector({
   providers: [compute],
   system: digitalOceanSystem({
     apiUrl: () => checkedUrl("DIGITALOCEAN_API_URL", DIGITALOCEAN_API_URL),

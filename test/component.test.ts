@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
+import { open, seal } from "jive-abstract-connector";
+import { digitalOceanOAuth } from "../src/oauth";
 import schema from "../src/component/schema";
 import { ACCESS_TOKEN, CODE, LEAK, OTHER_CODE, REDIRECT_URI, REFRESH_TOKEN, VERIFIER, cloud, resetCloud, serveDigitalOcean } from "./fakeDigitalOcean";
 
@@ -106,6 +108,48 @@ describe("connecting", () => {
     const answer = await action("connection:issue", { connection, caller: WORKFLOW, grant: { ...RUN, instance: "decomp/run-1" }, job });
     expect(answer.status === "unavailable" || answer.status === "refused").toBe(true);
     expect(JSON.stringify(answer)).not.toContain(ACCESS_TOKEN);
+  });
+});
+
+describe("a connection 0.2.0 sealed, whose credential has no team id", () => {
+  const LEGACY_ORGANIZATION = "org-legacy";
+  const binding = JSON.stringify([LEGACY_ORGANIZATION, "digitalocean"]);
+  /** Stores the credential exactly as 0.2.0 sealed it: no `account`. */
+  const storeLegacy = async (expiresAt: number): Promise<string> => {
+    const blob = JSON.stringify({ accessToken: ACCESS_TOKEN, refreshToken: REFRESH_TOKEN, expiresAt, clientId: digitalOceanOAuth.clientId, region: "atl1" });
+    const sealed = await seal(process.env["CONNECTION_KEY"], blob, binding);
+    if (typeof sealed === "string") throw new Error(sealed);
+    const stored = await t.mutation(makeFunctionReference<"mutation">("connection:store"), {
+      organization: LEGACY_ORGANIZATION, system: "digitalocean", account: { id: "team-uuid", name: "DigitalOcean team Acme" }, reach: ["decomp"],
+      sealed: sealed.sealed, keyVersion: sealed.keyVersion, expiresAt, refreshable: true,
+    });
+    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), { connection: stored.connection, organization: LEGACY_ORGANIZATION, holder: WORKFLOW.holder, grants: [RUN] });
+    return stored.connection;
+  };
+  const legacyCaller = { holder: WORKFLOW.holder, organization: LEGACY_ORGANIZATION };
+  const sealedBlob = async (id: string) => {
+    const [row] = await t.run((ctx) => ctx.db.query("connections").filter((q) => q.eq(q.field("_id"), id)).collect());
+    const opened = await open(process.env["CONNECTION_KEY"], row as any, binding);
+    if (typeof opened === "string") throw new Error(opened);
+    return { row, credential: JSON.parse(opened.plaintext) };
+  };
+
+  test("still starts, reads and removes workers, keeping them to the team DigitalOcean names for its token", async () => {
+    const legacy = await storeLegacy(Date.now() + 3_600_000);
+    expect(await action("workers:create", { connection: legacy, caller: legacyCaller, spec: SPEC })).toMatchObject({ status: "ready" });
+    expect((await workerRecords())[0]).toMatchObject({ organization: LEGACY_ORGANIZATION, account: "team-uuid" });
+    expect(await action("workers:get", { connection: legacy, caller: legacyCaller, id: "decomp/run-1" })).toMatchObject({ status: "found" });
+    expect(await action("workers:remove", { connection: legacy, caller: legacyCaller, id: "decomp/run-1" })).toMatchObject({ status: "removed" });
+    expect(cloud.droplets).toEqual([]);
+  });
+
+  test("seals the team id in on its next refresh, and its tokens stay sealed", async () => {
+    const legacy = await storeLegacy(Date.now() - 1);
+    expect(await action("workers:create", { connection: legacy, caller: legacyCaller, spec: SPEC })).toMatchObject({ status: "ready" });
+    const { row, credential } = await sealedBlob(legacy);
+    expect(credential).toMatchObject({ account: "team-uuid", accessToken: ACCESS_TOKEN });
+    expect(JSON.stringify(row)).not.toContain(ACCESS_TOKEN);
+    expect(JSON.stringify(row)).not.toContain(REFRESH_TOKEN);
   });
 });
 
