@@ -1,16 +1,16 @@
 import { Option, Schema } from "effect";
+import { NFS_REGIONS } from "../regions";
 
 /**
- * What connect code brings: the code DigitalOcean sent to the redirect, with the PKCE verifier and the public client it
- * was for, and the region workers with no volume run in. The code is exchanged inside the component, so a token first
- * exists there.
+ * What the Jive server brings once DigitalOcean has sent the code to its callback: the code, the PKCE verifier it kept,
+ * the redirect the code was issued for, and the person's answers to the connector's inputs (the region workers with no
+ * volume run in). The code is exchanged inside the component, so a token first exists there.
  */
 export interface ConsentBlob {
-  readonly clientId: string;
-  readonly redirectUri: string;
   readonly code: string;
-  readonly codeVerifier: string;
-  readonly region: string;
+  readonly verifier: string;
+  readonly redirectUri: string;
+  readonly inputs: { readonly region: (typeof NFS_REGIONS)[number] };
 }
 
 /** What a connection seals: DigitalOcean's tokens, the client they were issued to, and the region. */
@@ -23,7 +23,8 @@ export interface DigitalOceanCredential {
 }
 
 const Consent = Schema.Struct({
-  clientId: Schema.NonEmptyString, redirectUri: Schema.NonEmptyString, code: Schema.NonEmptyString, codeVerifier: Schema.NonEmptyString, region: Schema.NonEmptyString,
+  code: Schema.NonEmptyString, verifier: Schema.NonEmptyString, redirectUri: Schema.NonEmptyString,
+  inputs: Schema.Struct({ region: Schema.Literals(NFS_REGIONS) }),
 });
 const Stored = Schema.Struct({
   accessToken: Schema.NonEmptyString, refreshToken: Schema.NonEmptyString, expiresAt: Schema.Number, clientId: Schema.NonEmptyString, region: Schema.NonEmptyString,

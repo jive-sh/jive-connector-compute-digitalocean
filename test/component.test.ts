@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import schema from "../src/component/schema";
-import { ACCESS_TOKEN, CLIENT_ID, CODE, LEAK, REFRESH_TOKEN, VERIFIER, cloud, resetCloud, serveDigitalOcean } from "./fakeDigitalOcean";
+import { ACCESS_TOKEN, CODE, LEAK, REDIRECT_URI, REFRESH_TOKEN, VERIFIER, cloud, resetCloud, serveDigitalOcean } from "./fakeDigitalOcean";
 
 /** The component's own functions on an in-memory Convex: the gate in front of DigitalOcean's API, and that API's fake behind it. */
 
@@ -59,12 +59,16 @@ beforeEach(async () => {
   process.env["DIGITALOCEAN_API_URL"] = `http://127.0.0.1:${server.port}/v2`;
   process.env["DIGITALOCEAN_OAUTH_URL"] = `http://127.0.0.1:${server.port}/oauth`;
   t = convexTest(schema, modules);
-  const blob = JSON.stringify({ clientId: CLIENT_ID, redirectUri: "https://jive.sh/connect/digitalocean", code: CODE, codeVerifier: VERIFIER, region: "atl1" });
+  const blob = consent({});
   const answer = await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob });
   if (answer.status !== "connected") throw new Error(JSON.stringify(answer));
   connection = answer.connection;
   cloud.writes = [];
 });
+
+/** What the Jive server hands `connection:connect` once the code reaches its callback, with `changes` applied. */
+const consent = (changes: { code?: string; verifier?: string; redirectUri?: string; inputs?: unknown }) =>
+  JSON.stringify({ code: CODE, verifier: VERIFIER, redirectUri: REDIRECT_URI, inputs: { region: "atl1" }, ...changes });
 
 describe("connecting", () => {
   test("exchanges the consent code inside the component, seals the tokens, and names the team", async () => {
@@ -75,10 +79,20 @@ describe("connecting", () => {
   });
 
   test("a code DigitalOcean refuses connects nothing, and its words don't come back", async () => {
-    const blob = JSON.stringify({ clientId: CLIENT_ID, redirectUri: "https://jive.sh/connect/digitalocean", code: "stolen", codeVerifier: VERIFIER, region: "atl1" });
+    const blob = consent({ code: "stolen" });
     const answer = await action("connection:connect", { organization: "org-other", reach: ["x"], blob });
     expect(answer).toMatchObject({ status: "refused" });
     expect(JSON.stringify(answer)).not.toContain(LEAK);
+  });
+
+  test.each([
+    { name: "a verifier other than the one the sign-in started with", changes: { verifier: "guessed-verifier" } },
+    { name: "a redirect other than the server's callback", changes: { redirectUri: "https://attacker.example/callback" } },
+    { name: "a region outside the declared choices", changes: { inputs: { region: "sfo2" } } },
+    { name: "no inputs", changes: { inputs: undefined } },
+  ] satisfies ReadonlyArray<{ name: string; changes: Parameters<typeof consent>[0] }>)("$name connects nothing", async ({ changes }) => {
+    const answer = await action("connection:connect", { organization: "org-other", reach: ["x"], blob: consent(changes) });
+    expect(answer).toMatchObject({ status: "refused" });
   });
 
   test("disconnecting revokes the access token at DigitalOcean", async () => {

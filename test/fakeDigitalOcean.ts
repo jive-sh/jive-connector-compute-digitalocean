@@ -1,8 +1,11 @@
 /** DigitalOcean's API and OAuth endpoints as these tests serve them, on this machine only: nothing here reaches DigitalOcean. */
+import { digitalOceanOAuth } from "../src/oauth";
 
 export const ACCESS_TOKEN = "do-access-token-test";
 export const REFRESH_TOKEN = "do-refresh-token-test";
-export const CLIENT_ID = "jive-public-client";
+/** The client DigitalOcean registered for Jive, and the one redirect it allows: the Jive server's callback. */
+export const CLIENT_ID = digitalOceanOAuth.clientId;
+export const REDIRECT_URI = "https://adventurous-viper-740.convex.site/connectors/oauth/callback";
 export const CODE = "consent-code";
 export const VERIFIER = "pkce-verifier";
 /** What the fake's failures say, which no answer of the connector's may repeat. */
@@ -138,7 +141,7 @@ async function oauth(request: Request, path: string): Promise<Response> {
   if (path === "/oauth/token") {
     const tokens = { access_token: ACCESS_TOKEN, refresh_token: REFRESH_TOKEN, expires_in: 3600, token_type: "bearer" };
     if (form.get("grant_type") === "authorization_code") {
-      const ok = form.get("client_id") === CLIENT_ID && form.get("code") === CODE && form.get("code_verifier") === VERIFIER;
+      const ok = form.get("client_id") === CLIENT_ID && form.get("redirect_uri") === REDIRECT_URI && form.get("code") === CODE && form.get("code_verifier") === VERIFIER;
       return ok ? Response.json(tokens) : Response.json({ error: "invalid_grant", error_description: LEAK }, { status: 400 });
     }
     if (form.get("grant_type") === "refresh_token") {

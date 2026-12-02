@@ -21,13 +21,6 @@ export const digitalOceanSignInLayer = (url: string) => Layer.effect(DigitalOcea
   });
 
   const signIn: IDigitalOceanSignIn = {
-    authorizationUrl: ({ clientId, redirectUri, scopes, state, codeChallenge }) => {
-      const params = new URLSearchParams({
-        client_id: clientId, redirect_uri: redirectUri, response_type: "code", scope: scopes.join(" "), state,
-        code_challenge: codeChallenge, code_challenge_method: "S256",
-      });
-      return `${url}/authorize?${params.toString()}`;
-    },
     exchangeCode: ({ clientId, redirectUri, code, codeVerifier }) =>
       tokens({ grant_type: "authorization_code", client_id: clientId, redirect_uri: redirectUri, code, code_verifier: codeVerifier }),
     refresh: ({ clientId, refreshToken }) => tokens({ grant_type: "refresh_token", client_id: clientId, refresh_token: refreshToken }),

@@ -13,6 +13,7 @@ import { firewallRules, refusalOfPolicy } from "./network";
 import { DEADLINE_GRACE_MS, hasEnded } from "./records";
 import { DigitalOceanSignIn, SignInFailed } from "./signIn/interface";
 import { digitalOceanSignInLayer } from "./signIn/impl";
+import { digitalOceanOAuth } from "../oauth";
 import { sha256Hex } from "./hashing";
 import { cheapestSize } from "./sizes";
 
@@ -240,8 +241,9 @@ export function digitalOceanSystem(input: {
     exchange: ({ blob }) => withApi(function* () {
       const consent = consentOfBlob(blob);
       if (Option.isNone(consent)) return yield* Effect.fail(new SignInFailed({ code: "malformed" }));
-      const { clientId, redirectUri, code, codeVerifier, region } = consent.value;
-      const tokens = yield* (yield* DigitalOceanSignIn).exchangeCode({ clientId, redirectUri, code, codeVerifier });
+      const { code, verifier, redirectUri, inputs: { region } } = consent.value;
+      const { clientId } = digitalOceanOAuth;
+      const tokens = yield* (yield* DigitalOceanSignIn).exchangeCode({ clientId, redirectUri, code, codeVerifier: verifier });
       const account = yield* (yield* DigitalOceanApi).account(tokens.accessToken);
       const credential = { ...tokens, clientId, region };
       return { credential: credentialOf(credential, tokens), account: { id: account.teamId, name: `DigitalOcean team ${account.teamName}` } };

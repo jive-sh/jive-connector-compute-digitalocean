@@ -27,17 +27,23 @@ the droplet only whether its report was taken.
 
 ## Signing in
 
-A connection holds one DigitalOcean team's OAuth tokens. DigitalOcean registers a public OAuth client with no account
-and no secret ([dynamic client registration](https://docs.digitalocean.com/reference/api/oauth/)), and the person's
-whole part is the consent click on DigitalOcean's page. Connect code brings the code DigitalOcean sent to the redirect,
-the PKCE verifier, the client id and the region workers with no volume run in. The component exchanges the code, so a
-token first exists inside it. A public client's access token lasts an hour. The gate refreshes it, and DigitalOcean
-takes each refresh token once. Disconnecting revokes the access token.
+A connection holds one DigitalOcean team's OAuth tokens, and a person connects it from the Jive app: Compute, then
+DigitalOcean. Their whole part is picking the region and clicking Authorize on DigitalOcean's own page. No token is
+created, copied or pasted by hand.
 
-Where the sign-in itself runs (Jive's server, the extension or the installing app) is still open. Everything that signs
-in goes through one interface, `DigitalOceanSignIn` (`src/component/signIn/interface.ts`): the authorize link, the code
-exchange, the refresh and the revoke. The scopes it asks for are its `SCOPES`, and nothing beyond: account, droplets,
-firewalls, tags and NFS, plus reading regions, sizes, images, actions and VPCs.
+The package root exports two things the Jive server reads:
+
+- `digitalOceanIdentity` (`src/identity.ts`): the system, its name, and how it connects: one input, `region` (the
+  region workers with no volume run in, a choice of the regions with network file shares), then an `oauth-pkce` step.
+- `digitalOceanOAuth` (`src/oauth.ts`): DigitalOcean's authorization endpoint, Jive's client id and the scopes. The
+  client is public: DigitalOcean registered it by [dynamic client registration](https://docs.digitalocean.com/reference/api/oauth/)
+  with no secret, and its one redirect is the server's `/connectors/oauth/callback`.
+
+The server builds the consent link with its own state, its callback and the S256 challenge of a verifier it keeps. When
+the code comes back, it calls `connection:connect` with `{ code, verifier, redirectUri, inputs }`. The component
+exchanges the code (`DigitalOceanSignIn`, `src/component/signIn/interface.ts`), so a token first exists inside it, and
+seals the tokens behind the gate. A public client's access token lasts an hour; the gate refreshes it, and DigitalOcean
+takes each refresh token once. Disconnecting revokes the access token.
 
 A connection makes no credential for a job (`issue` is `unavailable`). A task's droplet holds only its one-time report
 secret.
