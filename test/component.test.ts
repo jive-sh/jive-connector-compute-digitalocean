@@ -1,0 +1,341 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { convexTest, type TestConvex } from "convex-test";
+import { makeFunctionReference } from "convex/server";
+import schema from "../src/component/schema";
+import { ACCESS_TOKEN, CLIENT_ID, CODE, LEAK, REFRESH_TOKEN, VERIFIER, cloud, resetCloud, serveDigitalOcean } from "./fakeDigitalOcean";
+
+/** The component's own functions on an in-memory Convex: the gate in front of DigitalOcean's API, and that API's fake behind it. */
+
+const modules = {
+  "/convex/_generated/api.js": async () => ({}),
+  "/convex/connection.ts": () => import("../src/component/connection"),
+  "/convex/workers.ts": () => import("../src/component/workers"),
+  "/convex/volumes.ts": () => import("../src/component/volumes"),
+  "/convex/records.ts": () => import("../src/component/records"),
+  "/convex/reports.ts": () => import("../src/component/reports"),
+};
+const ENVIRONMENT = ["CONNECTION_KEY", "WORKER_REPORT_URL", "DIGITALOCEAN_API_URL", "DIGITALOCEAN_OAUTH_URL"] as const;
+const before = new Map(ENVIRONMENT.map((name) => [name, process.env[name]]));
+
+const ORGANIZATION = "org-acme";
+const WORKFLOW = { holder: "workflow:decomp-compile", organization: ORGANIZATION };
+const RUN = { resourceType: "worker", instance: "*", permission: "run" };
+const MOUNT = { resourceType: "volume", instance: "decomp/compiler-cache", permission: "mount" };
+const ADMINISTER_VOLUMES = { resourceType: "volume", instance: "*", permission: "administer" };
+const SPEC = {
+  pool: "decomp", name: "run-1", image: "ghcr.io/open-empires/gate-compile:1.0.0", command: ["compile", "--batch", "20"],
+  environment: { JIVE_STEP: "compile" }, cpus: 4, memoryGib: 8, volumes: [] as Array<{ volume: string; path: string }>,
+  network: { kind: "none" as const }, timeoutSeconds: 600,
+};
+
+let server: ReturnType<typeof serveDigitalOcean>;
+let t: TestConvex<typeof schema>;
+let connection: string;
+
+const action = (name: string, args: Record<string, unknown>): Promise<any> => t.action(makeFunctionReference<"action">(name), args);
+const query = (name: string, args: Record<string, unknown>): Promise<any> => t.query(makeFunctionReference<"query">(name), args);
+const allow = (grants: ReadonlyArray<Record<string, string>>, holder = WORKFLOW.holder) =>
+  t.mutation(makeFunctionReference<"mutation">("connection:allow"), { connection, organization: ORGANIZATION, holder, grants: [...grants] });
+const create = (spec: Partial<typeof SPEC> = {}, caller = WORKFLOW) => action("workers:create", { connection, caller, spec: { ...SPEC, ...spec } });
+const get = (id = "decomp/run-1", caller = WORKFLOW) => action("workers:get", { connection, caller, id });
+const workerRecords = () => t.run((ctx) => ctx.db.query("workers").collect());
+/** What a worker's droplet would post, read off the user data the fake was given. */
+const reportOf = (droplet: { userData: string }) => ({
+  worker: droplet.userData.match(/^WORKER='([^']+)'$/m)![1]!,
+  secret: droplet.userData.match(/^echo '([0-9a-f]{64})' > \/run\/jive\/secret$/m)![1]!,
+});
+const report = (body: { worker: string; secret: string }, outcome: { exitCode: number | null; timedOut: boolean; output?: string } = { exitCode: 0, timedOut: false }) =>
+  action("reports:report", { ...body, exitCode: outcome.exitCode, timedOut: outcome.timedOut, outputBase64: btoa(outcome.output ?? "compiled 20 units\n") });
+
+beforeAll(() => { server = serveDigitalOcean(); });
+afterAll(() => {
+  server.stop(true);
+  for (const [name, value] of before) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+});
+beforeEach(async () => {
+  resetCloud();
+  process.env["CONNECTION_KEY"] = `1:${btoa(String.fromCharCode(...new Uint8Array(32).fill(7)))}`;
+  process.env["WORKER_REPORT_URL"] = "https://acme.convex.site/jive/worker-report";
+  process.env["DIGITALOCEAN_API_URL"] = `http://127.0.0.1:${server.port}/v2`;
+  process.env["DIGITALOCEAN_OAUTH_URL"] = `http://127.0.0.1:${server.port}/oauth`;
+  t = convexTest(schema, modules);
+  const blob = JSON.stringify({ clientId: CLIENT_ID, redirectUri: "https://jive.sh/connect/digitalocean", code: CODE, codeVerifier: VERIFIER, region: "atl1" });
+  const answer = await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob });
+  if (answer.status !== "connected") throw new Error(JSON.stringify(answer));
+  connection = answer.connection;
+  cloud.writes = [];
+});
+
+describe("connecting", () => {
+  test("exchanges the consent code inside the component, seals the tokens, and names the team", async () => {
+    expect(await query("connection:status", { connection, organization: ORGANIZATION })).toMatchObject({ status: "connected", account: { id: "team-uuid", name: "DigitalOcean team Acme" } });
+    const stored = JSON.stringify(await t.run((ctx) => ctx.db.query("connections").collect()));
+    expect(stored).not.toContain(ACCESS_TOKEN);
+    expect(stored).not.toContain(REFRESH_TOKEN);
+  });
+
+  test("a code DigitalOcean refuses connects nothing, and its words don't come back", async () => {
+    const blob = JSON.stringify({ clientId: CLIENT_ID, redirectUri: "https://jive.sh/connect/digitalocean", code: "stolen", codeVerifier: VERIFIER, region: "atl1" });
+    const answer = await action("connection:connect", { organization: "org-other", reach: ["x"], blob });
+    expect(answer).toMatchObject({ status: "refused" });
+    expect(JSON.stringify(answer)).not.toContain(LEAK);
+  });
+
+  test("disconnecting revokes the access token at DigitalOcean", async () => {
+    expect(await action("connection:disconnect", { connection, organization: ORGANIZATION })).toMatchObject({ status: "disconnected" });
+    expect(cloud.revoked).toEqual([ACCESS_TOKEN]);
+  });
+
+  test("makes no credential for a job", async () => {
+    await allow([RUN]);
+    const job = { repository: { id: "r1", owner: "acme", name: "site" }, environment: null, step: "deploy", idToken: null };
+    const answer = await action("connection:issue", { connection, caller: WORKFLOW, grant: { ...RUN, instance: "decomp/run-1" }, job });
+    expect(answer.status === "unavailable" || answer.status === "refused").toBe(true);
+    expect(JSON.stringify(answer)).not.toContain(ACCESS_TOKEN);
+  });
+});
+
+describe("starting a worker", () => {
+  test("makes its record, then a firewall bound to its own tag, then its droplet, in the cheapest size that fits", async () => {
+    await allow([RUN]);
+    const answer = await create();
+    expect(answer).toMatchObject({ status: "ready", resource: { id: "decomp/run-1", state: "starting", exitCode: null, output: null } });
+    const [droplet] = cloud.droplets;
+    const [firewall] = cloud.firewalls;
+    const [record] = await workerRecords();
+    expect(droplet).toMatchObject({ name: "jive-decomp-run-1", region: "atl1", size: "s-4vcpu-8gb", image: "docker-20-04" });
+    expect(droplet!.tags).toContain("jive-worker");
+    expect(droplet!.tags).toContain(record!.tag);
+    expect(firewall).toMatchObject({ name: record!.tag, tags: [record!.tag], inbound: [] });
+    expect(cloud.writes.indexOf("POST /v2/firewalls")).toBeLessThan(cloud.writes.indexOf("POST /v2/droplets"));
+    expect(record).toMatchObject({ dropletId: droplet!.id, firewallId: firewall!.id, state: "starting" });
+  });
+
+  test("keeps only the report secret's hash; the secret is in the droplet's user data alone", async () => {
+    await allow([RUN]);
+    await create();
+    const { secret } = reportOf(cloud.droplets[0]!);
+    const records = JSON.stringify(await workerRecords());
+    expect(records).not.toContain(secret);
+    expect(records).toContain(new Bun.CryptoHasher("sha256").update(secret).digest("hex"));
+  });
+
+  test("runs a kind of none with no network for the container, and a firewall that lets the host only pull and report", async () => {
+    await allow([RUN]);
+    await create();
+    expect(cloud.droplets[0]!.userData).toContain("'--network' 'none'");
+    expect(cloud.firewalls[0]!.outbound.map((rule: any) => `${rule.protocol}:${rule.ports}`)).toEqual(["tcp:443", "udp:53", "tcp:53"]);
+  });
+
+  test("is refused without a grant, and DigitalOcean is asked to make nothing", async () => {
+    expect(await create()).toMatchObject({ status: "refused" });
+    await allow([{ ...RUN, instance: "other" }]);
+    expect(await create()).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toEqual([]);
+  });
+
+  test("is refused outside the connection's reach", async () => {
+    await allow([RUN]);
+    expect(await create({ pool: "billing" })).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toEqual([]);
+  });
+
+  test.each([
+    { name: "an image that is a flag", spec: { image: "--privileged" } },
+    { name: "an image with a second word", spec: { image: "alpine --privileged" } },
+    { name: "an environment name a shell would read", spec: { environment: { "A;rm": "x" } } },
+    { name: "a value with a line break", spec: { environment: { A: "x\nB=y" } } },
+    { name: "a timeout of nothing", spec: { timeoutSeconds: 0 } },
+    { name: "a network address that is a word", spec: { network: { kind: "addresses" as const, addresses: ["example.com"] } } as any },
+  ])("refuses $name before anything is made", async ({ spec }) => {
+    await allow([RUN]);
+    expect(await create(spec)).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toEqual([]);
+    expect(await workerRecords()).toEqual([]);
+  });
+
+  test("of a name already used answers that worker, and starts no second machine", async () => {
+    await allow([RUN]);
+    await create();
+    expect(await create()).toMatchObject({ status: "ready", resource: { id: "decomp/run-1" } });
+    expect(cloud.droplets).toHaveLength(1);
+  });
+
+  test("that fails at DigitalOcean removes its firewall, ends failed, and says so without DigitalOcean's words", async () => {
+    await allow([RUN]);
+    cloud.failing = "POST /v2/droplets";
+    const answer = await create();
+    expect(answer).toMatchObject({ status: "refused" });
+    expect(JSON.stringify(answer)).not.toContain(LEAK);
+    expect(cloud.firewalls).toEqual([]);
+    expect(cloud.droplets).toEqual([]);
+    const [record] = await workerRecords();
+    expect(record).toMatchObject({ state: "failed" });
+    expect(record!.machineRemovedAt).not.toBeNull();
+  });
+});
+
+describe("a worker's report", () => {
+  test("is taken once: the result is kept, the droplet and firewall are removed at once, and get still answers it", async () => {
+    await allow([RUN]);
+    await create();
+    const body = reportOf(cloud.droplets[0]!);
+    expect(await report(body, { exitCode: 0, timedOut: false, output: "20 built, 0 refused\n" })).toEqual({ status: "accepted" });
+    // The removal the report scheduled to run at once; the one scheduled at the deadline is still to come and is skipped.
+    await t.finishAllScheduledFunctions(() => {});
+    expect(cloud.droplets).toEqual([]);
+    expect(cloud.firewalls).toEqual([]);
+    expect(await get()).toMatchObject({ status: "found", resource: { state: "succeeded", exitCode: 0, output: "20 built, 0 refused\n" } });
+    expect(await report(body)).toEqual({ status: "refused" });
+  });
+
+  test("of a failing task ends it failed with its exit code", async () => {
+    await allow([RUN]);
+    await create();
+    await report(reportOf(cloud.droplets[0]!), { exitCode: 2, timedOut: false });
+    expect(await get()).toMatchObject({ resource: { state: "failed", exitCode: 2 } });
+  });
+
+  test("with another secret, or for another worker, is refused and changes nothing", async () => {
+    await allow([RUN]);
+    await create();
+    await create({ name: "run-2" });
+    const first = reportOf(cloud.droplets[0]!);
+    const second = reportOf(cloud.droplets[1]!);
+    expect(await report({ worker: first.worker, secret: "0".repeat(64) })).toEqual({ status: "refused" });
+    expect(await report({ worker: first.worker, secret: second.secret })).toEqual({ status: "refused" });
+    expect(await report({ worker: "jive-worker-unknown", secret: first.secret })).toEqual({ status: "refused" });
+    expect(cloud.droplets).toHaveLength(2);
+    expect(await get()).toMatchObject({ resource: { state: "starting" } });
+  });
+
+  test("after the deadline is refused", async () => {
+    await allow([RUN]);
+    await create();
+    const body = reportOf(cloud.droplets[0]!);
+    await t.run(async (ctx) => {
+      for (const record of await ctx.db.query("workers").collect()) await ctx.db.patch(record._id, { deadline: Date.now() - 120_000 });
+    });
+    expect(await report(body)).toEqual({ status: "refused" });
+  });
+});
+
+describe("a worker past its deadline", () => {
+  test("has its removal scheduled when it starts, for just after its deadline", async () => {
+    await allow([RUN]);
+    await create({ timeoutSeconds: 600 });
+    const [record] = await workerRecords();
+    const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+    expect(scheduled.map(({ name, args, scheduledTime }) => ({ name, args, scheduledTime }))).toContainEqual({
+      name: "records:removeMachine", args: [{ tag: record!.tag }], scheduledTime: record!.deadline + 60_000,
+    });
+  });
+
+  test("that was removed can't report afterwards", async () => {
+    await allow([RUN]);
+    await create();
+    const body = reportOf(cloud.droplets[0]!);
+    await action("workers:remove", { connection, caller: WORKFLOW, id: "decomp/run-1" });
+    expect(await report(body)).toEqual({ status: "refused" });
+  });
+
+  test("is ended timedOut and its machine removed by the removal scheduled when it started", async () => {
+    await allow([RUN]);
+    await create();
+    const [record] = await workerRecords();
+    await t.run((ctx) => ctx.db.patch(record!._id, { deadline: Date.now() - 1 }));
+    await action("records:removeMachine", { tag: record!.tag });
+    expect(cloud.droplets).toEqual([]);
+    expect(cloud.firewalls).toEqual([]);
+    expect(await get()).toMatchObject({ resource: { state: "timedOut", exitCode: null } });
+  });
+
+  test("is removed by the next call's sweep when its scheduled removal never ran", async () => {
+    await allow([RUN]);
+    await create();
+    await create({ name: "run-2" });
+    const [first] = await workerRecords();
+    await t.run((ctx) => ctx.db.patch(first!._id, { deadline: Date.now() - 120_000 }));
+    await get("decomp/run-2");
+    expect(cloud.droplets.map(({ name }) => name)).toEqual(["jive-decomp-run-2"]);
+    expect(await get()).toMatchObject({ resource: { state: "timedOut" } });
+  });
+});
+
+describe("the sweep", () => {
+  test("removes a droplet of the organization's that no live worker owns, and no one else's", async () => {
+    await allow([RUN]);
+    await create();
+    const organizationTag = cloud.droplets[0]!.tags.find((tag) => tag.startsWith("jive-org-"))!;
+    cloud.droplets.push({ id: 1, name: "orphan", region: "atl1", size: "s-4vcpu-8gb", image: "x", tags: ["jive-worker", organizationTag, "jive-worker-gone"], userData: "", vpcId: null, status: "active" });
+    cloud.droplets.push({ id: 2, name: "agentic-workspace", region: "sfo2", size: "s-4vcpu-8gb", image: "x", tags: [], userData: "", vpcId: null, status: "active" });
+    cloud.droplets.push({ id: 3, name: "another-orgs", region: "atl1", size: "s-4vcpu-8gb", image: "x", tags: ["jive-worker", "jive-org-0000000000000000"], userData: "", vpcId: null, status: "active" });
+    await get();
+    expect(cloud.droplets.map(({ name }) => name).sort()).toEqual(["agentic-workspace", "another-orgs", "jive-decomp-run-1"]);
+  });
+});
+
+describe("removing a worker", () => {
+  test("removes its machine at once and keeps its record, ended failed", async () => {
+    await allow([RUN]);
+    await create();
+    expect(await action("workers:remove", { connection, caller: WORKFLOW, id: "decomp/run-1" })).toEqual({ status: "removed" });
+    expect(cloud.droplets).toEqual([]);
+    expect(cloud.firewalls).toEqual([]);
+    expect(await get()).toMatchObject({ resource: { state: "failed" } });
+  });
+
+  test("a droplet created just before its id was recorded is found by its tag and removed", async () => {
+    await allow([RUN]);
+    await create();
+    const [record] = await workerRecords();
+    await t.run((ctx) => ctx.db.patch(record!._id, { dropletId: null, firewallId: null }));
+    await action("workers:remove", { connection, caller: WORKFLOW, id: "decomp/run-1" });
+    expect(cloud.droplets).toEqual([]);
+    expect(cloud.firewalls).toEqual([]);
+  });
+});
+
+describe("volumes", () => {
+  test("a worker mounts a share it may mount, in the share's region and VPC, with NFS to its host and nothing else", async () => {
+    await allow([RUN, MOUNT]);
+    await allow([ADMINISTER_VOLUMES], "organization:acme");
+    const admin = { holder: "organization:acme", organization: ORGANIZATION };
+    expect(await action("volumes:create", { connection, caller: admin, spec: { pool: "decomp", name: "compiler-cache", sizeGib: 50, region: "nyc2" } }))
+      .toMatchObject({ status: "ready", resource: { id: "decomp/compiler-cache", state: "creating" } });
+    expect(await create({ volumes: [{ volume: "decomp/compiler-cache", path: "/cache" }] })).toMatchObject({ status: "refused" });
+    cloud.shares[0]!.status = "ACTIVE";
+    expect(await create({ volumes: [{ volume: "decomp/compiler-cache", path: "/cache" }] })).toMatchObject({ status: "ready" });
+    const droplet = cloud.droplets[0]!;
+    expect(droplet).toMatchObject({ region: "nyc2", vpcId: "vpc-nyc2" });
+    expect(droplet.userData).toContain("o=addr=10.10.0.5,nfsvers=4.1,rw");
+    expect(droplet.userData).toContain("type=volume,source=jive-volume-0,target=/cache");
+    expect(cloud.firewalls[0]!.outbound).toContainEqual({ protocol: "tcp", ports: "2049", destinations: { addresses: ["10.10.0.5/32"] } });
+  });
+
+  test("a worker may not mount a share it has no grant on", async () => {
+    await allow([RUN]);
+    cloud.shares.push({ id: "nfs-1", name: "jive-decomp-compiler-cache", region: "atl1", sizeGib: 50, status: "ACTIVE", host: "10.10.0.5", mountPath: "/t/s", vpcIds: ["vpc-atl1"] });
+    expect(await create({ volumes: [{ volume: "decomp/compiler-cache", path: "/cache" }] })).toMatchObject({ status: "refused" });
+    expect(cloud.droplets).toEqual([]);
+  });
+
+  test("grows and is never shrunk, and is removed", async () => {
+    await allow([ADMINISTER_VOLUMES], "organization:acme");
+    const admin = { connection, caller: { holder: "organization:acme", organization: ORGANIZATION } };
+    await action("volumes:create", { ...admin, spec: { pool: "decomp", name: "compiler-cache", sizeGib: 50, region: "atl1" } });
+    expect(await action("volumes:update", { ...admin, id: "decomp/compiler-cache", changes: { sizeGib: 40 } })).toMatchObject({ status: "refused" });
+    expect(await action("volumes:update", { ...admin, id: "decomp/compiler-cache", changes: { sizeGib: 100 } })).toMatchObject({ status: "inProgress" });
+    expect(cloud.shares[0]!.sizeGib).toBe(100);
+    expect(await action("volumes:list", { ...admin, parent: { pool: "decomp" } })).toMatchObject({ status: "listed", resources: [{ id: "decomp/compiler-cache", sizeGib: 100 }] });
+    expect(await action("volumes:remove", { ...admin, id: "decomp/compiler-cache" })).toEqual({ status: "removed" });
+    expect(cloud.shares).toEqual([]);
+  });
+
+  test("a share under DigitalOcean's smallest isn't made", async () => {
+    await allow([ADMINISTER_VOLUMES], "organization:acme");
+    const answer = await action("volumes:create", { connection, caller: { holder: "organization:acme", organization: ORGANIZATION }, spec: { pool: "decomp", name: "small", sizeGib: 10, region: "atl1" } });
+    expect(answer).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toEqual([]);
+  });
+});

@@ -1,0 +1,150 @@
+import { dockerNetwork, type NetworkPolicy } from "./network";
+
+/** DigitalOcean refuses user data over 64 KiB. */
+export const USER_DATA_LIMIT = 64 * 1024;
+/** The most of a task's output the report carries: its end. */
+export const OUTPUT_LIMIT = 64 * 1024;
+
+/** A volume as the boot script mounts it: the share's NFS address and the container path. */
+export interface MountedVolume {
+  readonly host: string;
+  readonly exportPath: string;
+  readonly containerPath: string;
+}
+
+export interface BootScriptInput {
+  readonly workerId: string;
+  readonly image: string;
+  readonly command: ReadonlyArray<string>;
+  readonly environment: Readonly<Record<string, string>>;
+  readonly volumes: ReadonlyArray<MountedVolume>;
+  readonly network: NetworkPolicy;
+  /** Milliseconds since the epoch: past it the container is killed and the worker reported timed out. */
+  readonly deadline: number;
+  readonly reportUrl: string;
+  readonly reportSecret: string;
+}
+
+/**
+ * THE ONLY DOCKER FLAGS A TASK'S CONTAINER RUNS WITH, each with the values it may take. Anything else, such as
+ * `--privileged`, `--cap-add`, `--device`, `--pid host` or a bind mount, is refused (`refusalOfRunFlags`), so no spec
+ * and no change to this module can hand a container the host.
+ */
+const ALLOWED_FLAGS: Readonly<Record<string, (value: string) => boolean>> = {
+  "--rm": () => true,
+  "--name": (value) => value === "jive-task",
+  "--env-file": (value) => value === "/run/jive/task.env",
+  "--cap-drop": (value) => value === "NET_RAW",
+  "--security-opt": (value) => value === "no-new-privileges",
+  "--network": (value) => value === "none" || value === "jivetask",
+  "--mount": (value) => /^type=volume,source=jive-volume-\d+,target=\/[A-Za-z0-9._/-]+$/.test(value),
+};
+const FLAGS_WITHOUT_VALUE = new Set(["--rm"]);
+
+/**
+ * An image reference: an optional registry host and port, lowercase path components, and a tag and/or digest. Nothing
+ * that starts with "-", holds a space, or could be read as a flag or a second word.
+ */
+const IMAGE = /^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d+)?\/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:\/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*(?::[\w][\w.-]{0,127})?(?:@sha256:[a-f0-9]{64})?$/;
+const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** A container path: absolute, plain, not the root, and with nothing Docker's `--mount` syntax would read. */
+const CONTAINER_PATH = /^\/[A-Za-z0-9._/-]+$/;
+
+/** Why a worker's container can't be described safely, or null. */
+export function refusalOfContainer(input: Pick<BootScriptInput, "image" | "environment" | "volumes">): string | null {
+  if (!IMAGE.test(input.image)) return `"${input.image}" is no image reference`;
+  for (const [name, value] of Object.entries(input.environment)) {
+    if (!ENVIRONMENT_NAME.test(name)) return `"${name}" is no environment variable name`;
+    if (value.includes("\n") || value.includes("\r") || value.includes("\0")) return `the value of ${name} holds a line break or a NUL, which an env file can't carry`;
+  }
+  for (const { containerPath } of input.volumes) {
+    if (!CONTAINER_PATH.test(containerPath) || containerPath.split("/").some((part) => part === "..") || containerPath.replace(/\/+$/, "") === "") {
+      return `"${containerPath}" is no path a volume can be mounted at`;
+    }
+  }
+  return null;
+}
+
+/** Why Docker flags would run the container with more than its own sandbox, or null: every flag must be allowed, with an allowed value. */
+export function refusalOfRunFlags(flags: ReadonlyArray<string>): string | null {
+  for (let index = 0; index < flags.length; index += 1) {
+    const flag = flags[index]!;
+    const allowed = ALLOWED_FLAGS[flag];
+    if (allowed === undefined) return `the container would run with ${flag}, which no task may`;
+    if (FLAGS_WITHOUT_VALUE.has(flag)) continue;
+    const value = flags[index + 1];
+    if (value === undefined || !allowed(value)) return `the container would run with ${flag} ${value ?? ""}, which no task may`;
+    index += 1;
+  }
+  return null;
+}
+
+/** A word the shell reads as itself, whatever it holds. */
+export const shellQuote = (word: string): string => `'${word.replaceAll("'", `'\\''`)}'`;
+
+const base64 = (text: string): string => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
+
+/** What `docker run` gets: Docker's flags, then the image, then the task's own command, kept apart so only the flags are checked. */
+export function dockerRun(input: BootScriptInput): { readonly flags: ReadonlyArray<string>; readonly image: string; readonly command: ReadonlyArray<string> } {
+  const mounts = input.volumes.flatMap((volume, index) => ["--mount", `type=volume,source=jive-volume-${index},target=${volume.containerPath}`]);
+  return {
+    flags: [
+      "--rm", "--name", "jive-task", "--env-file", "/run/jive/task.env", "--cap-drop", "NET_RAW", "--security-opt", "no-new-privileges",
+      ...dockerNetwork(input.network).runArguments, ...mounts,
+    ],
+    image: input.image,
+    command: input.command,
+  };
+}
+
+/**
+ * The droplet's user data: a script that pulls the image, mounts the volumes, runs the task once with its network
+ * narrowed to its kind, and posts its exit code and the end of its output to the report address with the worker's
+ * one-time secret. It never runs the container privileged: the run arguments are checked before anything is written.
+ */
+export function bootScript(input: BootScriptInput): string {
+  const containerRefusal = refusalOfContainer(input);
+  if (containerRefusal !== null) throw new Error(containerRefusal);
+  const run = dockerRun(input);
+  const runRefusal = refusalOfRunFlags(run.flags);
+  if (runRefusal !== null) throw new Error(runRefusal);
+  const environment = Object.entries(input.environment).map(([name, value]) => `${name}=${value}`).join("\n");
+  const deadlineSeconds = Math.floor(input.deadline / 1000);
+  const volumeLines = input.volumes.map((volume, index) =>
+    `docker volume create --driver local --opt type=nfs4 --opt ${shellQuote(`o=addr=${volume.host},nfsvers=4.1,rw`)} --opt ${shellQuote(`device=:${volume.exportPath}`)} jive-volume-${index} > /dev/null || fail 'a volume could not be mounted'`);
+  const script = [
+    "#!/bin/bash",
+    "# Written by jive-connector-compute-digitalocean: runs one task, reports it, and the connector then removes this droplet.",
+    "set -u",
+    "mkdir -p /run/jive && chmod 700 /run/jive",
+    `WORKER=${shellQuote(input.workerId)}`,
+    `REPORT_URL=${shellQuote(input.reportUrl)}`,
+    `echo ${shellQuote(input.reportSecret)} > /run/jive/secret`,
+    `DEADLINE=${deadlineSeconds}`,
+    "LOG=/run/jive/task.log",
+    ": > \"$LOG\"",
+    "report() {",
+    "  local exit_code=$1 timed_out=$2",
+    `  local output; output=$(tail -c ${OUTPUT_LIMIT} "$LOG" | base64 -w0)`,
+    "  printf '{\"worker\":\"%s\",\"secret\":\"%s\",\"exitCode\":%s,\"timedOut\":%s,\"outputBase64\":\"%s\"}' \"$WORKER\" \"$(cat /run/jive/secret)\" \"$exit_code\" \"$timed_out\" \"$output\" > /run/jive/report.json",
+    "  curl -sS --retry 10 --retry-all-errors --retry-delay 3 --max-time 30 -X POST -H 'content-type: application/json' --data-binary @/run/jive/report.json \"$REPORT_URL\" > /dev/null",
+    "  rm -f /run/jive/secret /run/jive/report.json",
+    "}",
+    "fail() { echo \"jive: $1\" >> \"$LOG\"; report null false; exit 1; }",
+    "command -v docker > /dev/null || fail 'this machine has no docker'",
+    `echo ${shellQuote(base64(environment))} | base64 -d > /run/jive/task.env && chmod 600 /run/jive/task.env`,
+    `remaining=$((DEADLINE - $(date +%s)))`,
+    "[ \"$remaining\" -gt 0 ] || { echo 'jive: the deadline passed before the task started' >> \"$LOG\"; report null true; exit 0; }",
+    `timeout "$remaining" docker pull ${shellQuote(input.image)} >> "$LOG" 2>&1 || fail 'the image could not be pulled'`,
+    ...volumeLines,
+    ...dockerNetwork(input.network).setup.map((line) => `${line} || fail 'the network could not be set up'`),
+    `remaining=$((DEADLINE - $(date +%s)))`,
+    "[ \"$remaining\" -gt 0 ] || { echo 'jive: the deadline passed while the task was being set up' >> \"$LOG\"; report null true; exit 0; }",
+    `timeout --kill-after=10 "$remaining" docker run ${[...run.flags, run.image, ...run.command].map(shellQuote).join(" ")} >> "$LOG" 2>&1`,
+    "code=$?",
+    "if [ \"$code\" -eq 124 ] || [ \"$code\" -eq 137 ] && [ \"$(date +%s)\" -ge \"$DEADLINE\" ]; then docker rm -f jive-task > /dev/null 2>&1; report null true; else report \"$code\" false; fi",
+    "",
+  ].join("\n");
+  if (new TextEncoder().encode(script).length > USER_DATA_LIMIT) throw new Error("the task's environment and command make the droplet's user data larger than DigitalOcean's 64 KiB");
+  return script;
+}

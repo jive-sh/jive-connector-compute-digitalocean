@@ -1,0 +1,51 @@
+{
+  "$schema": "./package.schema.json",
+  "name": "jive-connector-compute-digitalocean",
+  "description": "A Jive compute connector for DigitalOcean: each worker runs its task on a droplet of its own, behind a Cloud Firewall and Docker isolation of the kind its step allows, mounts network file shares as volumes, reports its result once, and is always removed afterwards.",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "jive:cicd:get-config": "jive-connector-compute cicd get-config",
+    "jive:cicd:build": "jive-connector-compute cicd build",
+    "jive:cicd:audit": "jive-connector-compute cicd audit && bun test",
+    "jive:cicd:deploy:plan": "jive-connector-compute cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-connector-compute cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-connector-compute cicd deploy",
+    "codegen": "jive-connector-compute codegen",
+    "dev": "jive-connector-compute dev"
+  },
+  "dependencies": {
+    "effect": "4.2.0",
+    "jive-abstract-connector": "0.7.0",
+    "jive-abstract-connector-compute": "0.1.0"
+  },
+  "peerDependencies": {
+    "convex": "^1.48.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.14",
+    "convex": "1.51.0",
+    "convex-test": "0.0.75",
+    "typescript": "^5.9.3"
+  },
+  "jive": {
+    "cicd": {
+      "deploy": {
+        "verb": "Publish Tag",
+        "branches": {
+          "main": [
+            "latest"
+          ]
+        },
+        "previews": false,
+        "sequentially": true
+      },
+      "runsOnPullRequests": true,
+      "runsOn": "ubuntu-latest",
+      "requiredSecrets": [
+        "NPM_TOKEN"
+      ]
+    }
+  }
+}

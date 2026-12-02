@@ -1,0 +1,159 @@
+/** DigitalOcean's API and OAuth endpoints as these tests serve them, on this machine only: nothing here reaches DigitalOcean. */
+
+export const ACCESS_TOKEN = "do-access-token-test";
+export const REFRESH_TOKEN = "do-refresh-token-test";
+export const CLIENT_ID = "jive-public-client";
+export const CODE = "consent-code";
+export const VERIFIER = "pkce-verifier";
+/** What the fake's failures say, which no answer of the connector's may repeat. */
+export const LEAK = "internal detail of DigitalOcean's";
+
+export interface FakeDroplet {
+  id: number;
+  name: string;
+  region: string;
+  size: string;
+  image: string;
+  tags: Array<string>;
+  userData: string;
+  vpcId: string | null;
+  status: string;
+}
+export interface FakeFirewall {
+  id: string;
+  name: string;
+  tags: Array<string>;
+  inbound: Array<any>;
+  outbound: Array<any>;
+}
+export interface FakeShare {
+  id: string;
+  name: string;
+  region: string;
+  sizeGib: number;
+  status: string;
+  host: string;
+  mountPath: string;
+  vpcIds: Array<string>;
+}
+
+export const cloud = {
+  droplets: [] as Array<FakeDroplet>,
+  firewalls: [] as Array<FakeFirewall>,
+  shares: [] as Array<FakeShare>,
+  revoked: [] as Array<string>,
+  /** Part of a "METHOD path" whose calls are answered with an error. */
+  failing: undefined as string | undefined,
+  /** Every call that would change something, as "METHOD path". */
+  writes: [] as Array<string>,
+  nextId: 1000,
+};
+
+export function resetCloud(): void {
+  Object.assign(cloud, { droplets: [], firewalls: [], shares: [], revoked: [], failing: undefined, writes: [], nextId: 1000 });
+}
+
+const SIZES = [
+  { slug: "s-4vcpu-8gb", vcpus: 4, memory: 8192, price_hourly: 0.07143, regions: ["atl1", "nyc2"], available: true },
+  { slug: "c-4", vcpus: 4, memory: 8192, price_hourly: 0.125, regions: ["atl1", "nyc2"], available: true },
+  { slug: "s-2vcpu-4gb", vcpus: 2, memory: 4096, price_hourly: 0.03571, regions: ["atl1", "nyc2"], available: true },
+  { slug: "s-8vcpu-16gb", vcpus: 8, memory: 16384, price_hourly: 0.14286, regions: ["atl1"], available: true },
+];
+const VPCS = [{ id: "vpc-atl1", region: "atl1", default: true }, { id: "vpc-nyc2", region: "nyc2", default: true }];
+
+const dropletJson = (d: FakeDroplet) => ({ id: d.id, name: d.name, status: d.status, tags: d.tags, region: { slug: d.region }, vpc_uuid: d.vpcId });
+const shareJson = (s: FakeShare) => ({ id: s.id, name: s.name, region: s.region, size_gib: s.sizeGib, status: s.status, host: s.host, mount_path: s.mountPath, vpc_ids: s.vpcIds });
+
+async function api(request: Request, path: string): Promise<Response> {
+  if (request.headers.get("authorization") !== `Bearer ${ACCESS_TOKEN}`) return Response.json({ message: LEAK }, { status: 401 });
+  const method = request.method;
+  const call = `${method} ${path}`;
+  if (method !== "GET") cloud.writes.push(call);
+  if (cloud.failing !== undefined && call.includes(cloud.failing)) return Response.json({ message: LEAK }, { status: 500 });
+  const url = new URL(request.url);
+  if (call === "GET /v2/account") return Response.json({ account: { team: { uuid: "team-uuid", name: "Acme" } } });
+  if (call === "GET /v2/sizes") return Response.json({ sizes: SIZES });
+  if (call === "GET /v2/vpcs") return Response.json({ vpcs: VPCS });
+  if (call === "POST /v2/droplets") {
+    const body: any = await request.json();
+    const droplet: FakeDroplet = { id: cloud.nextId++, name: body.name, region: body.region, size: body.size, image: body.image, tags: body.tags, userData: body.user_data, vpcId: body.vpc_uuid ?? null, status: "new" };
+    cloud.droplets.push(droplet);
+    return Response.json({ droplet: dropletJson(droplet) }, { status: 202 });
+  }
+  if (call === "GET /v2/droplets") {
+    const tag = url.searchParams.get("tag_name");
+    return Response.json({ droplets: cloud.droplets.filter(({ tags }) => tag === null || tags.includes(tag)).map(dropletJson) });
+  }
+  const droplet = path.match(/^\/v2\/droplets\/(\d+)$/);
+  if (droplet !== null) {
+    const found = cloud.droplets.find(({ id }) => String(id) === droplet[1]);
+    if (found === undefined) return Response.json({ message: "not found" }, { status: 404 });
+    if (method === "DELETE") { cloud.droplets = cloud.droplets.filter((d) => d !== found); return new Response(null, { status: 204 }); }
+    return Response.json({ droplet: dropletJson(found) });
+  }
+  if (call === "POST /v2/firewalls") {
+    const body: any = await request.json();
+    const firewall: FakeFirewall = { id: `fw-${cloud.nextId++}`, name: body.name, tags: body.tags ?? [], inbound: body.inbound_rules, outbound: body.outbound_rules };
+    cloud.firewalls.push(firewall);
+    return Response.json({ firewall: { id: firewall.id, name: firewall.name, droplet_ids: [] } }, { status: 202 });
+  }
+  if (call === "GET /v2/firewalls") return Response.json({ firewalls: cloud.firewalls.map(({ id, name }) => ({ id, name, droplet_ids: [] })) });
+  const firewall = path.match(/^\/v2\/firewalls\/([^/]+)$/);
+  if (firewall !== null && method === "DELETE") {
+    const before = cloud.firewalls.length;
+    cloud.firewalls = cloud.firewalls.filter(({ id }) => id !== firewall[1]);
+    return new Response(null, { status: before === cloud.firewalls.length ? 404 : 204 });
+  }
+  if (call === "POST /v2/nfs") {
+    const body: any = await request.json();
+    const share: FakeShare = { id: `nfs-${cloud.nextId++}`, name: body.name, region: body.region, sizeGib: body.size_gib, status: "CREATING", host: "10.10.0.5", mountPath: `/team/${body.name}`, vpcIds: body.vpc_ids };
+    cloud.shares.push(share);
+    return Response.json({ share: shareJson(share) }, { status: 201 });
+  }
+  if (call === "GET /v2/nfs") {
+    const region = url.searchParams.get("region");
+    return Response.json({ shares: cloud.shares.filter((s) => region === null || s.region === region).map(shareJson) });
+  }
+  const resize = path.match(/^\/v2\/nfs\/([^/]+)\/actions$/);
+  if (resize !== null && method === "POST") {
+    const body: any = await request.json();
+    const share = cloud.shares.find(({ id }) => id === resize[1]);
+    if (share === undefined) return Response.json({ message: "not found" }, { status: 404 });
+    share.sizeGib = body.params.size_gib;
+    return Response.json({ action: { status: "IN_PROGRESS" } }, { status: 201 });
+  }
+  const share = path.match(/^\/v2\/nfs\/([^/]+)$/);
+  if (share !== null) {
+    const found = cloud.shares.find(({ id }) => id === share[1]);
+    if (found === undefined) return Response.json({ message: "not found" }, { status: 404 });
+    if (method === "DELETE") { cloud.shares = cloud.shares.filter((s) => s !== found); return new Response(null, { status: 204 }); }
+    return Response.json({ share: shareJson(found) });
+  }
+  return Response.json({ message: `no fake for ${call}` }, { status: 418 });
+}
+
+async function oauth(request: Request, path: string): Promise<Response> {
+  if (cloud.failing !== undefined && `${request.method} ${path}`.includes(cloud.failing)) return Response.json({ error: LEAK }, { status: 500 });
+  const form = new URLSearchParams(await request.text());
+  if (path === "/oauth/token") {
+    const tokens = { access_token: ACCESS_TOKEN, refresh_token: REFRESH_TOKEN, expires_in: 3600, token_type: "bearer" };
+    if (form.get("grant_type") === "authorization_code") {
+      const ok = form.get("client_id") === CLIENT_ID && form.get("code") === CODE && form.get("code_verifier") === VERIFIER;
+      return ok ? Response.json(tokens) : Response.json({ error: "invalid_grant", error_description: LEAK }, { status: 400 });
+    }
+    if (form.get("grant_type") === "refresh_token") {
+      return form.get("refresh_token") === REFRESH_TOKEN ? Response.json(tokens) : Response.json({ error: "invalid_grant" }, { status: 400 });
+    }
+  }
+  if (path === "/oauth/revoke") { cloud.revoked.push(form.get("token") ?? ""); return new Response(null, { status: 200 }); }
+  return Response.json({ error: "no fake" }, { status: 418 });
+}
+
+export const serveDigitalOcean = () => Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  fetch(request) {
+    const path = new URL(request.url).pathname;
+    return path.startsWith("/oauth/") ? oauth(request, path) : api(request, path);
+  },
+});

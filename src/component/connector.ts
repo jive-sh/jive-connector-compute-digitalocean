@@ -1,0 +1,24 @@
+import { Option } from "effect";
+import { defineConnector } from "jive-abstract-connector";
+import { compute } from "jive-abstract-connector-compute";
+import type { DigitalOceanCredential } from "./credential";
+import { DIGITALOCEAN_API_URL } from "./digitalOceanApi/impl";
+import { DIGITALOCEAN_OAUTH_URL } from "./signIn/impl";
+import { digitalOceanSystem } from "./system";
+
+/** DigitalOcean's address, or a test's on this machine: the token is sent nowhere else in the clear. */
+function checkedUrl(name: string, fallback: string): string {
+  const url = process.env[name] ?? fallback;
+  if (!/^https:\/\//.test(url) && !/^http:\/\/127\.0\.0\.1:\d+(\/|$)/.test(url)) throw new Error(`${name} is neither HTTPS nor on this machine`);
+  return url;
+}
+
+/** The system's code is in system.ts; the functions are in connection.ts and one file per resource type. */
+export const connector: ReturnType<typeof defineConnector<readonly [typeof compute], DigitalOceanCredential>> = defineConnector({
+  providers: [compute],
+  system: digitalOceanSystem({
+    apiUrl: () => checkedUrl("DIGITALOCEAN_API_URL", DIGITALOCEAN_API_URL),
+    oauthUrl: () => checkedUrl("DIGITALOCEAN_OAUTH_URL", DIGITALOCEAN_OAUTH_URL),
+    reportUrl: () => Option.fromNullishOr(process.env["WORKER_REPORT_URL"]),
+  }),
+});

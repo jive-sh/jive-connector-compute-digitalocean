@@ -1,0 +1,40 @@
+import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+import { connectionTables } from "jive-abstract-connector";
+import { workerState } from "jive-abstract-connector-compute";
+
+// The component's own tables; an installing app can't read them, and a credential is stored only sealed.
+export default defineSchema({
+  ...connectionTables,
+
+  /**
+   * Every worker this component started: the one record of its machine and its result, written before anything is
+   * created at DigitalOcean, so no droplet it makes is ever without one.
+   */
+  workers: defineTable({
+    organization: v.string(),
+    /** The worker's id, `<pool>/<name>`. */
+    worker: v.string(),
+    /** The tag its droplet and firewall carry, unique to it: what the report and the sweep find it by. */
+    tag: v.string(),
+    /** Who created it, which removing it acts as. */
+    caller: v.object({ holder: v.string(), organization: v.string() }),
+    region: v.string(),
+    dropletId: v.union(v.number(), v.null()),
+    firewallId: v.union(v.string(), v.null()),
+    /** sha256 of the one-time report secret, hex. Null once a report used it. */
+    reportSecretHash: v.union(v.string(), v.null()),
+    deadline: v.number(),
+    state: workerState,
+    exitCode: v.union(v.number(), v.null()),
+    /** The end of the task's output, as a file in the component's storage. */
+    output: v.union(v.id("_storage"), v.null()),
+    createdAt: v.number(),
+    endedAt: v.union(v.number(), v.null()),
+    /** When its droplet and firewall were confirmed gone. */
+    machineRemovedAt: v.union(v.number(), v.null()),
+  })
+    .index("by_organization_and_worker", ["organization", "worker"])
+    .index("by_tag", ["tag"])
+    .index("by_organization_and_machine_removed", ["organization", "machineRemovedAt"]),
+});
