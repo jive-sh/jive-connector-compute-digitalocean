@@ -200,6 +200,7 @@ function* createWorker(input: { readonly ctx: SystemCtx; readonly credential: Di
       network: spec.network, deadline, reportUrl: reportUrl.value, reportSecret: secret,
     });
     const rules = firewallRules({ policy: spec.network, volumeHosts: mounted.volumes.map(({ host }) => host) });
+    yield* api.createTag({ token, name: tag });
     const firewall = yield* api.createFirewall({ token, name: tag, tags: [tag], inbound: rules.inbound, outbound: rules.outbound });
     yield* run(() => ctx.runMutation(records.attachMachine, { tag, firewallId: firewall.id }));
     const droplet = yield* api.createDroplet({

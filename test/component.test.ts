@@ -275,12 +275,20 @@ describe("starting a worker", () => {
     expect(cloud.droplets).toHaveLength(1);
   });
 
-  test("that fails at DigitalOcean removes its firewall, ends failed, and says so without DigitalOcean's words", async () => {
+  test("repeats DigitalOcean's words without any long hex run in them", async () => {
+    await allow([RUN]);
+    cloud.failing = "POST /v2/droplets";
+    cloud.failingSecret = " " + "ab".repeat(32);
+    const answer = await create();
+    expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining(LEAK) });
+    expect(JSON.stringify(answer)).not.toContain("ab".repeat(32));
+  });
+
+  test("that fails at DigitalOcean removes its firewall, ends failed, and says why in DigitalOcean's words", async () => {
     await allow([RUN]);
     cloud.failing = "POST /v2/droplets";
     const answer = await create();
-    expect(answer).toMatchObject({ status: "refused" });
-    expect(JSON.stringify(answer)).not.toContain(LEAK);
+    expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining(`HTTP 500: ${LEAK}`) });
     expect(cloud.firewalls).toEqual([]);
     expect(cloud.droplets).toEqual([]);
     const [record] = await workerRecords();

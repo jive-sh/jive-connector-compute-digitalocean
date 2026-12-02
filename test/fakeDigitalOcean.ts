@@ -46,21 +46,24 @@ export interface FakeShare {
 export const cloud = {
   droplets: [] as Array<FakeDroplet>,
   firewalls: [] as Array<FakeFirewall>,
+  tags: [] as Array<string>,
   shares: [] as Array<FakeShare>,
   revoked: [] as Array<string>,
   /** Part of a "METHOD path" whose calls are answered with an error. */
   failing: undefined as string | undefined,
+  /** Appended to the failing call's message, to check it is cut from what the connector repeats. */
+  failingSecret: undefined as string | undefined,
   /** Every call that would change something, as "METHOD path". */
   writes: [] as Array<string>,
   nextId: 1000,
 };
 
 /** The second team's own droplets, firewalls and shares, which the first team's token never sees. */
-export const otherTeamCloud = { droplets: [] as Array<FakeDroplet>, firewalls: [] as Array<FakeFirewall>, shares: [] as Array<FakeShare> };
+export const otherTeamCloud = { droplets: [] as Array<FakeDroplet>, firewalls: [] as Array<FakeFirewall>, shares: [] as Array<FakeShare>, tags: [] as Array<string> };
 
 export function resetCloud(): void {
-  Object.assign(otherTeamCloud, { droplets: [], firewalls: [], shares: [] });
-  Object.assign(cloud, { droplets: [], firewalls: [], shares: [], revoked: [], failing: undefined, writes: [], nextId: 1000 });
+  Object.assign(otherTeamCloud, { droplets: [], firewalls: [], shares: [], tags: [] });
+  Object.assign(cloud, { droplets: [], firewalls: [], tags: [], shares: [], revoked: [], failing: undefined, failingSecret: undefined, writes: [], nextId: 1000 });
 }
 
 const SIZES = [
@@ -83,7 +86,7 @@ async function api(request: Request, path: string): Promise<Response> {
   const method = request.method;
   const call = `${method} ${path}`;
   if (method !== "GET") cloud.writes.push(call);
-  if (cloud.failing !== undefined && call.includes(cloud.failing)) return Response.json({ message: LEAK }, { status: 500 });
+  if (cloud.failing !== undefined && call.includes(cloud.failing)) return Response.json({ message: `${LEAK}${cloud.failingSecret ?? ""}` }, { status: 500 });
   const url = new URL(request.url);
   if (call === "GET /v2/account") return Response.json({ account: { team: otherTeam ? { uuid: "team-other-uuid", name: "Acme Labs" } : { uuid: "team-uuid", name: "Acme" } } });
   if (call === "GET /v2/sizes") return Response.json({ sizes: SIZES });
@@ -105,8 +108,16 @@ async function api(request: Request, path: string): Promise<Response> {
     if (method === "DELETE") { team.droplets = team.droplets.filter((d) => d !== found); return new Response(null, { status: 204 }); }
     return Response.json({ droplet: dropletJson(found) });
   }
+  if (call === "POST /v2/tags") {
+    const body: any = await request.json();
+    team.tags.push(body.name);
+    return Response.json({ tag: { name: body.name } }, { status: 201 });
+  }
   if (call === "POST /v2/firewalls") {
     const body: any = await request.json();
+    // Like DigitalOcean (as the connector reads it): a firewall may only name tags that exist.
+    const missing = (body.tags ?? []).find((tag: string) => !team.tags.includes(tag));
+    if (missing !== undefined) return Response.json({ id: "unprocessable_entity", message: `tag ${missing} not found` }, { status: 422 });
     const firewall: FakeFirewall = { id: `fw-${cloud.nextId++}`, name: body.name, tags: body.tags ?? [], inbound: body.inbound_rules, outbound: body.outbound_rules };
     team.firewalls.push(firewall);
     return Response.json({ firewall: { id: firewall.id, name: firewall.name, droplet_ids: [] } }, { status: 202 });

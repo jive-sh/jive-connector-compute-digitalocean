@@ -49,10 +49,17 @@ interface Request {
   readonly request: HttpClientRequest.HttpClientRequest;
 }
 
+const decodeRefusal = Schema.decodeUnknownOption(Schema.Struct({ message: Schema.String }));
+/** DigitalOcean's words, at most 300 characters, with any run of 32 or more hex digits cut out. */
+const redacted = (message: string): string => message.replace(/[0-9a-f]{32,}/gi, "…").slice(0, 300);
+
 class DigitalOceanApiImpl implements IDigitalOceanApi {
   constructor(private readonly url: string, private readonly client: HttpClient.HttpClient) {}
 
-  /** The answer in `schema`'s shape, or none for a 404. Every other failure names the call, never the reply. */
+  /**
+   * The answer in `schema`'s shape, or none for a 404. A refusal names the call and carries DigitalOcean's own message,
+   * so its cause is kept with the worker that failed; long hex runs (a token, a report secret) are cut from it first.
+   */
   private *ask<A>(input: Request & { readonly schema: Schema.Codec<A, unknown> }): Effect.fn.Return<Option.Option<A>, DigitalOceanRequestFailed> {
     const failed = (detail: string) => new DigitalOceanRequestFailed({ purpose: input.purpose, detail });
     const response = yield* pipe(
@@ -60,7 +67,10 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
       Effect.mapError(() => failed("it could not be reached")),
     );
     if (response.status === 404) return Option.none();
-    if (response.status < 200 || response.status >= 300) return yield* Effect.fail(failed(`it answered HTTP ${response.status}`));
+    if (response.status < 200 || response.status >= 300) {
+      const said = yield* pipe(response.json, Effect.map((body) => Option.getOrUndefined(decodeRefusal(body))?.message), Effect.orElseSucceed(() => undefined));
+      return yield* Effect.fail(failed(`it answered HTTP ${response.status}${said === undefined ? "" : `: ${redacted(said)}`}`));
+    }
     if (response.status === 204) return Option.some(yield* pipe(Schema.decodeUnknownEffect(input.schema)(null), Effect.mapError(() => failed("it answered nothing where an answer was expected"))));
     const json = yield* pipe(response.json, Effect.mapError(() => failed("its answer is not JSON")));
     const decoded = yield* pipe(Schema.decodeUnknownEffect(input.schema)(json), Effect.mapError(() => failed("its answer is not in the shape Jive reads")));
@@ -136,6 +146,10 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
     const body = { name, tags, inbound_rules: inbound.map(ruleOf("sources")), outbound_rules: outbound.map(ruleOf("destinations")) };
     const { firewall } = yield* this.required({ token, purpose: `create the firewall "${name}"`, request: this.post("/firewalls", body), schema: FirewallReply });
     return { id: firewall.id, name: firewall.name, dropletIds: firewall.droplet_ids ?? [] };
+  }
+
+  *createTag({ token, name }: { readonly token: string; readonly name: string }) {
+    yield* this.required({ token, purpose: `create the tag "${name}"`, request: this.post("/tags", { name }), schema: Ignored });
   }
 
   *firewalls(token: string) {
