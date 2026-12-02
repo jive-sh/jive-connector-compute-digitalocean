@@ -1,3 +1,4 @@
+import type { ConnectorIdentity } from "jive-abstract-connector";
 import { NFS_REGIONS } from "./regions";
 
 /**
@@ -12,4 +13,4 @@ export const digitalOceanIdentity = {
     inputs: [{ name: "region", input: { _tag: "Choice", options: NFS_REGIONS } }],
     steps: [{ kind: "oauth-pkce" }, { kind: "done" }],
   },
-} as const;
+} as const satisfies ConnectorIdentity;

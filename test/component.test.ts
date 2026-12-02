@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import schema from "../src/component/schema";
-import { ACCESS_TOKEN, CODE, LEAK, REDIRECT_URI, REFRESH_TOKEN, VERIFIER, cloud, resetCloud, serveDigitalOcean } from "./fakeDigitalOcean";
+import { ACCESS_TOKEN, CODE, LEAK, OTHER_CODE, REDIRECT_URI, REFRESH_TOKEN, VERIFIER, cloud, resetCloud, serveDigitalOcean } from "./fakeDigitalOcean";
 
 /** The component's own functions on an in-memory Convex: the gate in front of DigitalOcean's API, and that API's fake behind it. */
 
@@ -106,6 +106,62 @@ describe("connecting", () => {
     const answer = await action("connection:issue", { connection, caller: WORKFLOW, grant: { ...RUN, instance: "decomp/run-1" }, job });
     expect(answer.status === "unavailable" || answer.status === "refused").toBe(true);
     expect(JSON.stringify(answer)).not.toContain(ACCESS_TOKEN);
+  });
+});
+
+describe("several DigitalOcean teams in one organization", () => {
+  /** Connects the organization's second team, and lets the workflow run workers through it too. */
+  const connectOtherTeam = async (): Promise<string> => {
+    const answer = await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({ code: OTHER_CODE }) });
+    if (answer.status !== "connected") throw new Error(JSON.stringify(answer));
+    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), { connection: answer.connection, organization: ORGANIZATION, holder: WORKFLOW.holder, grants: [RUN, { resourceType: "worker", instance: "*", permission: "administer" }] });
+    return answer.connection;
+  };
+
+  test("forOrganization lists every connected team", async () => {
+    const other = await connectOtherTeam();
+    const listed = await query("connection:forOrganization", { organization: ORGANIZATION });
+    expect(listed.map(({ connection: id, account }: { connection: string; account: { id: string } }) => ({ id, account: account.id })).sort((a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id)))
+      .toEqual([{ id: connection, account: "team-uuid" }, { id: other, account: "team-other-uuid" }].sort((a, b) => a.id.localeCompare(b.id)));
+  });
+
+  test("another team's connection neither sees, lists nor removes a worker, and calls DigitalOcean for none of it", async () => {
+    await allow([RUN]);
+    expect(await create()).toMatchObject({ status: "ready" });
+    const other = await connectOtherTeam();
+    cloud.writes = [];
+    expect(await action("workers:get", { connection: other, caller: WORKFLOW, id: "decomp/run-1" })).toMatchObject({ status: "missing" });
+    expect(await action("workers:list", { connection: other, caller: WORKFLOW, parent: { pool: "decomp" } })).toMatchObject({ status: "listed", resources: [] });
+    expect(await action("workers:remove", { connection: other, caller: WORKFLOW, id: "decomp/run-1" })).toMatchObject({ status: "missing" });
+    expect(cloud.writes).toEqual([]);
+    expect((await workerRecords())[0]).toMatchObject({ account: "team-uuid", machineRemovedAt: null });
+    expect(await action("workers:create", { connection: other, caller: WORKFLOW, spec: SPEC })).toMatchObject({ status: "refused" });
+  });
+
+  test("another team's sweep leaves a worker past its deadline to its own team, which removes it", async () => {
+    await allow([RUN]);
+    expect(await create()).toMatchObject({ status: "ready" });
+    const [record] = await workerRecords();
+    await t.run((ctx) => ctx.db.patch(record!._id, { deadline: Date.now() - 120_000 }));
+    const other = await connectOtherTeam();
+    expect(await action("workers:list", { connection: other, caller: WORKFLOW, parent: { pool: "decomp" } })).toMatchObject({ status: "listed" });
+    expect((await workerRecords())[0]).toMatchObject({ machineRemovedAt: null });
+    expect(cloud.droplets).toHaveLength(1);
+    await get();
+    expect((await workerRecords())[0]!.machineRemovedAt).not.toBeNull();
+    expect(cloud.droplets).toEqual([]);
+  });
+
+  test("the scheduled removal goes through the worker's own team's connection when the organization has two", async () => {
+    await allow([RUN]);
+    expect(await create()).toMatchObject({ status: "ready" });
+    await connectOtherTeam();
+    const [record] = await workerRecords();
+    await t.run((ctx) => ctx.db.patch(record!._id, { deadline: Date.now() - 1 }));
+    await action("records:removeMachine", { tag: record!.tag });
+    expect((await workerRecords())[0]).toMatchObject({ state: "timedOut" });
+    expect((await workerRecords())[0]!.machineRemovedAt).not.toBeNull();
+    expect(cloud.droplets).toEqual([]);
   });
 });
 

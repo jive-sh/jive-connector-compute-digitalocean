@@ -13,12 +13,14 @@ export interface ConsentBlob {
   readonly inputs: { readonly region: (typeof NFS_REGIONS)[number] };
 }
 
-/** What a connection seals: DigitalOcean's tokens, the client they were issued to, and the region. */
+/** What a connection seals: DigitalOcean's tokens, the client they were issued to, the team they act as, and the region. */
 export interface DigitalOceanCredential {
   readonly accessToken: string;
   readonly refreshToken: string;
   readonly expiresAt: number;
   readonly clientId: string;
+  /** The DigitalOcean team's id: the connection's account, which each worker records so it is only ever read and removed through it. */
+  readonly account: string;
   readonly region: string;
 }
 
@@ -27,7 +29,7 @@ const Consent = Schema.Struct({
   inputs: Schema.Struct({ region: Schema.Literals(NFS_REGIONS) }),
 });
 const Stored = Schema.Struct({
-  accessToken: Schema.NonEmptyString, refreshToken: Schema.NonEmptyString, expiresAt: Schema.Number, clientId: Schema.NonEmptyString, region: Schema.NonEmptyString,
+  accessToken: Schema.NonEmptyString, refreshToken: Schema.NonEmptyString, expiresAt: Schema.Number, clientId: Schema.NonEmptyString, account: Schema.NonEmptyString, region: Schema.NonEmptyString,
 });
 
 const decodeConsent = Schema.decodeUnknownOption(Schema.fromJsonString(Consent));

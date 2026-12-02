@@ -44,13 +44,13 @@ export const inPool = internalQuery({
 export const insert = internalMutation({
   args: {
     organization: v.string(), worker: v.string(), tag: v.string(), caller: v.object({ holder: v.string(), organization: v.string() }),
-    region: v.string(), reportSecretHash: v.string(), deadline: v.number(), now: v.number(),
+    account: v.string(), region: v.string(), reportSecretHash: v.string(), deadline: v.number(), now: v.number(),
   },
   handler: async (ctx, args): Promise<Id<"workers"> | null> => {
     const existing = await ctx.db.query("workers").withIndex("by_organization_and_worker", (q) => q.eq("organization", args.organization).eq("worker", args.worker)).unique();
     if (existing !== null) return null;
     const id = await ctx.db.insert("workers", {
-      organization: args.organization, worker: args.worker, tag: args.tag, caller: args.caller, region: args.region,
+      organization: args.organization, worker: args.worker, tag: args.tag, caller: args.caller, account: args.account, region: args.region,
       dropletId: null, firewallId: null, reportSecretHash: args.reportSecretHash, deadline: args.deadline,
       state: "starting", exitCode: null, output: null, createdAt: args.now, endedAt: null, machineRemovedAt: null,
     });
@@ -135,9 +135,10 @@ export const removeMachine = internalAction({
   handler: async (ctx, { tag }): Promise<void> => {
     const record: Doc<"workers"> | null = await ctx.runQuery(makeFunctionReference<"query">("records:ofTag"), { tag });
     if (record === null || record.machineRemovedAt !== null) return;
-    const found = await ctx.runQuery(makeFunctionReference<"query">("connection:ofOrganization"), { organization: record.organization });
-    if (found.status !== "connected") return;
-    const removed = await ctx.runAction(makeFunctionReference<"action">("workers:remove"), { connection: found.connection, caller: record.caller, id: record.worker });
+    const connections: Array<{ connection: string; account: { id: string } }> = await ctx.runQuery(makeFunctionReference<"query">("connection:forOrganization"), { organization: record.organization });
+    const own = connections.find(({ account }) => account.id === record.account);
+    if (own === undefined) return;
+    const removed = await ctx.runAction(makeFunctionReference<"action">("workers:remove"), { connection: own.connection, caller: record.caller, id: record.worker });
     if (removed.status === "refused") console.warn(`the machine of ${record.worker} wasn't removed: ${removed.reason}`);
   },
 });

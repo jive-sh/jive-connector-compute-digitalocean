@@ -45,6 +45,13 @@ exchanges the code (`DigitalOceanSignIn`, `src/component/signIn/interface.ts`), 
 seals the tokens behind the gate. A public client's access token lasts an hour; the gate refreshes it, and DigitalOcean
 takes each refresh token once. Disconnecting revokes the access token.
 
+An organization may connect several DigitalOcean teams. `connection:forOrganization` lists one entry per team (its
+account is the team's id and name), and `connection:ofOrganization` refuses when there is more than one, so callers name
+the connection. Each worker records the team whose connection started it. It is read, listed and removed only through that
+connection, and the sweep of one team's connection never touches another team's workers. The removal at a worker's
+deadline and the check of a volume's `mount` grant find the connection by that team's id. A worker id is unique per
+organization: starting one already started through another team's connection is refused.
+
 A connection makes no credential for a job (`issue` is `unavailable`). A task's droplet holds only its one-time report
 secret.
 
@@ -96,7 +103,7 @@ worker call. Give workflows `run` on every worker (`*`) of their pools, so they 
 - `bun test` runs the component on an in-memory Convex (convex-test) against a fake DigitalOcean API and OAuth server
   on 127.0.0.1 (`test/fakeDigitalOcean.ts`). The boot script, the firewall rules and Docker's flags have tests of their
   own (`test/bootScript.test.ts`). Every cleanup path, the single-use report and the refusal of every flag but the
-  allowed ones fail a test when broken: a mutation check broke each in turn, and all 13 broken versions failed.
+  allowed ones fail a test when broken: a mutation check broke each in turn: all 13 broken versions failed, as did 6 more that each let one team's connection reach another team's workers.
 - After changing the component's functions, run `bun run codegen`, which regenerates `src/component/_generated`
   against a local Convex backend. Commit the result.
 - A push to `main` publishes the version in package.json to npm.

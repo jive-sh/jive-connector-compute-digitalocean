@@ -19,6 +19,8 @@ export default defineSchema({
     tag: v.string(),
     /** Who created it, which removing it acts as. */
     caller: v.object({ holder: v.string(), organization: v.string() }),
+    /** The DigitalOcean team whose connection started it: its machine is read and removed only through that connection. */
+    account: v.string(),
     region: v.string(),
     dropletId: v.union(v.number(), v.null()),
     firewallId: v.union(v.string(), v.null()),

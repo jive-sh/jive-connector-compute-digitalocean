@@ -13,6 +13,7 @@ import { firewallRules, refusalOfPolicy } from "./network";
 import { DEADLINE_GRACE_MS, hasEnded } from "./records";
 import { DigitalOceanSignIn, SignInFailed } from "./signIn/interface";
 import { digitalOceanSignInLayer } from "./signIn/impl";
+import { digitalOceanIdentity } from "../identity";
 import { digitalOceanOAuth } from "../oauth";
 import { sha256Hex } from "./hashing";
 import { cheapestSize } from "./sizes";
@@ -45,14 +46,14 @@ const records = {
   find: makeFunctionReference<"query", { organization: string; worker: string }, Doc<"workers"> | null>("records:find"),
   withMachines: makeFunctionReference<"query", { organization: string }, Array<Doc<"workers">>>("records:withMachines"),
   inPool: makeFunctionReference<"query", { organization: string; pool: string }, Array<Doc<"workers">>>("records:inPool"),
-  insert: makeFunctionReference<"mutation", { organization: string; worker: string; tag: string; caller: Caller; region: string; reportSecretHash: string; deadline: number; now: number }, string | null>("records:insert"),
+  insert: makeFunctionReference<"mutation", { organization: string; worker: string; tag: string; caller: Caller; account: string; region: string; reportSecretHash: string; deadline: number; now: number }, string | null>("records:insert"),
   attachMachine: makeFunctionReference<"mutation", { tag: string; dropletId?: number; firewallId?: string }, null>("records:attachMachine"),
   end: makeFunctionReference<"mutation", { tag: string; state: WorkerResource["state"]; exitCode: number | null; now: number }, null>("records:end"),
   running: makeFunctionReference<"mutation", { tag: string }, null>("records:running"),
   machineRemoved: makeFunctionReference<"mutation", { tag: string; now: number }, null>("records:machineRemoved"),
   outputText: makeFunctionReference<"action", { output: string }, string | null>("records:outputText"),
 };
-const connectionOf = makeFunctionReference<"query", { organization: string }, { status: "connected"; connection: string } | { status: "missing" }>("connection:ofOrganization");
+const connectionsOf = makeFunctionReference<"query", { organization: string }, Array<{ connection: string; account: { id: string } }>>("connection:forOrganization");
 const authorized = makeFunctionReference<"query", Record<string, unknown>, { status: string; reason?: string }>("connection:authorized");
 
 /** Convex's own calls as Effects; the component's functions never fail for the system's reasons, so a throw is a defect. */
@@ -97,11 +98,12 @@ function* removeMachine(input: { readonly ctx: SystemCtx; readonly token: string
  * or is past its deadline, and every droplet with the organization's tag that no live worker owns. So a machine whose
  * report and scheduled removal both failed still goes with the next call.
  */
-function* sweep(input: { readonly ctx: SystemCtx; readonly token: string; readonly organization: string }) {
-  const { ctx, token, organization } = input;
+function* sweep(input: { readonly ctx: SystemCtx; readonly credential: DigitalOceanCredential; readonly organization: string }) {
+  const { ctx, credential, organization } = input;
+  const token = credential.accessToken;
   const api = yield* DigitalOceanApi;
   const now = Date.now();
-  const open = yield* run(() => ctx.runQuery(records.withMachines, { organization }));
+  const open = (yield* run(() => ctx.runQuery(records.withMachines, { organization }))).filter(({ account }) => account === credential.account);
   for (const record of open) {
     if (hasEnded(record.state) || now > record.deadline + DEADLINE_GRACE_MS) yield* removeMachine({ ctx, token, record });
   }
@@ -130,12 +132,14 @@ function* workerOf(input: { readonly ctx: SystemCtx; readonly token: string; rea
 }
 
 /** Each volume a worker mounts, if the caller may mount it and its share is ready; else why not. */
-function* mountedVolumes(input: { readonly ctx: SystemCtx; readonly token: string; readonly caller: Caller; readonly spec: WorkerSpec }) {
-  const { ctx, token, caller, spec } = input;
+function* mountedVolumes(input: { readonly ctx: SystemCtx; readonly credential: DigitalOceanCredential; readonly caller: Caller; readonly spec: WorkerSpec }) {
+  const { ctx, credential, caller, spec } = input;
+  const token = credential.accessToken;
   const api = yield* DigitalOceanApi;
   if (spec.volumes.length === 0) return { volumes: [] as Array<MountedVolume & { readonly share: Share }> };
-  const found = yield* run(() => ctx.runQuery(connectionOf, { organization: caller.organization }));
-  if (found.status !== "connected") return refused("the organization has no compute connection");
+  // The grant is checked on the connection whose token this is: the one connected as this team.
+  const found = (yield* run(() => ctx.runQuery(connectionsOf, { organization: caller.organization }))).find(({ account }) => account.id === credential.account);
+  if (found === undefined) return refused("the organization has no compute connection for this DigitalOcean team");
   const shares = yield* api.shares({ token, region: Option.none() });
   const volumes: Array<MountedVolume & { readonly share: Share }> = [];
   for (const { volume, path } of spec.volumes) {
@@ -160,8 +164,9 @@ function* createWorker(input: { readonly ctx: SystemCtx; readonly credential: Di
   const api = yield* DigitalOceanApi;
   const organization = caller.organization;
   const worker = `${spec.pool}/${spec.name}`;
-  yield* sweep({ ctx, token, organization });
+  yield* sweep({ ctx, credential, organization });
   const existing = yield* run(() => ctx.runQuery(records.find, { organization, worker }));
+  if (existing !== null && existing.account !== credential.account) return refused(`a worker ${worker} was started through another DigitalOcean connection`);
   if (existing !== null) return { status: "ready" as const, resource: yield* workerOf({ ctx, token, record: existing }) };
 
   if (Option.isNone(reportUrl)) return refused("the component's WORKER_REPORT_URL isn't set, so no worker could report its result");
@@ -172,7 +177,7 @@ function* createWorker(input: { readonly ctx: SystemCtx; readonly credential: Di
   const containerRefusal = refusalOfContainer({ image: spec.image, environment: spec.environment, volumes: spec.volumes.map(({ path }) => ({ host: "", exportPath: "", containerPath: path })) });
   if (containerRefusal !== null) return refused(containerRefusal);
 
-  const mounted = yield* mountedVolumes({ ctx, token, caller, spec });
+  const mounted = yield* mountedVolumes({ ctx, credential, caller, spec });
   if ("status" in mounted) return mounted;
   const region = mounted.volumes[0]?.share.region ?? credential.region;
   const size = cheapestSize({ sizes: yield* api.sizes(token), region, cpus: spec.cpus, memoryGib: spec.memoryGib });
@@ -185,7 +190,7 @@ function* createWorker(input: { readonly ctx: SystemCtx; readonly credential: Di
   const deadline = now + spec.timeoutSeconds * 1000;
   // Only the secret's hash is kept: the secret itself goes to the droplet alone.
   const reportSecretHash = yield* sha256(secret);
-  const inserted = yield* run(() => ctx.runMutation(records.insert, { organization, worker, tag, caller, region, reportSecretHash, deadline, now }));
+  const inserted = yield* run(() => ctx.runMutation(records.insert, { organization, worker, tag, caller, account: credential.account, region, reportSecretHash, deadline, now }));
   if (inserted === null) return refused(`a worker ${worker} was started at the same time`);
 
   const started = yield* pipe(Effect.gen(function* () {
@@ -229,7 +234,7 @@ export function digitalOceanSystem(input: {
     blob: blobOfCredential({ ...credential, ...tokens }), expiresAt: tokens.expiresAt, refreshable: true,
   });
   return {
-    system: "digitalocean",
+    system: digitalOceanIdentity.system,
     refusals: {
       refused: "DigitalOcean refused the sign-in",
       unreachable: "DigitalOcean's sign-in couldn't be reached",
@@ -245,7 +250,7 @@ export function digitalOceanSystem(input: {
       const { clientId } = digitalOceanOAuth;
       const tokens = yield* (yield* DigitalOceanSignIn).exchangeCode({ clientId, redirectUri, code, codeVerifier: verifier });
       const account = yield* (yield* DigitalOceanApi).account(tokens.accessToken);
-      const credential = { ...tokens, clientId, region };
+      const credential = { ...tokens, clientId, account: account.teamId, region };
       return { credential: credentialOf(credential, tokens), account: { id: account.teamId, name: `DigitalOcean team ${account.teamName}` } };
     }),
     end: ({ token }) => withApi(function* () {
@@ -263,22 +268,22 @@ export function digitalOceanSystem(input: {
       worker: {
         create: ({ token: credential, ctx, caller, spec }) => withApi(() => createWorker({ ctx, credential, caller, spec, reportUrl: input.reportUrl() })),
         get: ({ token: credential, ctx, caller, id }) => withApi(function* () {
-          yield* sweep({ ctx, token: credential.accessToken, organization: caller.organization });
+          yield* sweep({ ctx, credential, organization: caller.organization });
           const record = yield* run(() => ctx.runQuery(records.find, { organization: caller.organization, worker: id }));
-          if (record === null) return { status: "missing" as const };
+          if (record === null || record.account !== credential.account) return { status: "missing" as const };
           return { status: "found" as const, resource: yield* workerOf({ ctx, token: credential.accessToken, record }) };
         }),
         list: ({ token: credential, ctx, caller, parent }) => withApi(function* () {
-          yield* sweep({ ctx, token: credential.accessToken, organization: caller.organization });
+          yield* sweep({ ctx, credential, organization: caller.organization });
           const inPool = yield* run(() => ctx.runQuery(records.inPool, { organization: caller.organization, pool: parent.pool }));
           const workers: Array<WorkerResource> = [];
-          for (const record of inPool) workers.push(yield* workerOf({ ctx, token: credential.accessToken, record }));
+          for (const record of inPool.filter(({ account }) => account === credential.account)) workers.push(yield* workerOf({ ctx, token: credential.accessToken, record }));
           return workers;
         }),
         update: () => Effect.succeed(refused("a worker's machine is never changed while it runs; start another worker")),
         remove: ({ token: credential, ctx, caller, id }) => withApi(function* () {
           const record = yield* run(() => ctx.runQuery(records.find, { organization: caller.organization, worker: id }));
-          if (record === null) return { status: "missing" as const };
+          if (record === null || record.account !== credential.account) return { status: "missing" as const };
           if (record.machineRemovedAt === null) yield* removeMachine({ ctx, token: credential.accessToken, record });
           return { status: "removed" as const };
         }),
