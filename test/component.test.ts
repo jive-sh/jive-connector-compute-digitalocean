@@ -226,7 +226,7 @@ describe("starting a worker", () => {
   test("makes its record, then a firewall bound to its own tag, then its droplet, in the cheapest size that fits", async () => {
     await allow([RUN]);
     const answer = await create();
-    expect(answer).toMatchObject({ status: "ready", resource: { id: "decomp/run-1", state: "starting", exitCode: null, output: null } });
+    expect(answer).toMatchObject({ status: "ready", resource: { id: "decomp/run-1", state: "starting", exitCode: null, output: null, machines: 1 } });
     const [droplet] = cloud.droplets;
     const [firewall] = cloud.firewalls;
     const [record] = await workerRecords();
@@ -322,7 +322,7 @@ describe("a worker's report", () => {
     await t.finishAllScheduledFunctions(() => {});
     expect(cloud.droplets).toEqual([]);
     expect(cloud.firewalls).toEqual([]);
-    expect(await get()).toMatchObject({ status: "found", resource: { state: "succeeded", exitCode: 0, output: "20 built, 0 refused\n" } });
+    expect(await get()).toMatchObject({ status: "found", resource: { state: "succeeded", exitCode: 0, output: "20 built, 0 refused\n", machines: 0 } });
     expect(await report(body)).toEqual({ status: "refused" });
   });
 

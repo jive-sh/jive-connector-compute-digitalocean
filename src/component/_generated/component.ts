@@ -308,6 +308,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               endedAt: number | null;
               exitCode: number | null;
               id: string;
+              machines: number;
               name: string;
               output: string | null;
               pool: string;
@@ -335,6 +336,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               endedAt: number | null;
               exitCode: number | null;
               id: string;
+              machines: number;
               name: string;
               output: string | null;
               pool: string;
@@ -361,6 +363,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               endedAt: number | null;
               exitCode: number | null;
               id: string;
+              machines: number;
               name: string;
               output: string | null;
               pool: string;
@@ -401,6 +404,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               endedAt: number | null;
               exitCode: number | null;
               id: string;
+              machines: number;
               name: string;
               output: string | null;
               pool: string;

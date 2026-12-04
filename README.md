@@ -75,7 +75,8 @@ secret.
 6. When the container exits, the droplet posts its exit code and the last 64 KiB of its output to `WORKER_REPORT_URL`
    with its secret. `reports:report` takes it once, before the deadline, and only with that worker's secret. The output
    is stored as a file, and the worker's machine is removed at once.
-7. `workers:get` answers the worker's state, exit code and output, before and after its machine is gone.
+7. `workers:get` answers the worker's state, exit code and output, before and after its machine is gone, and `machines`:
+   how many droplets DigitalOcean shows carrying the worker's own tag at that moment (0.4.0), 0 once its machine is gone.
 
 A container never runs privileged. The only Docker flags it gets are the ones this connector writes, each with only
 the values it writes (`ALLOWED_FLAGS`). Anything else, such as `--privileged`, `--cap-add`, `--device`, `--pid host`,

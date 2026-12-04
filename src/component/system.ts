@@ -116,7 +116,10 @@ function* sweep(input: { readonly ctx: SystemCtx; readonly credential: DigitalOc
   }
 }
 
-/** A worker as `get` answers it; a starting one whose droplet is up is running. */
+/**
+ * A worker as `get` answers it; a starting one whose droplet is up is running. `machines` is read from DigitalOcean
+ * each time: the droplets carrying the worker's own tag, which every droplet made for it carries from creation.
+ */
 function* workerOf(input: { readonly ctx: SystemCtx; readonly token: string; readonly record: Doc<"workers"> }): Effect.fn.Return<WorkerResource, DigitalOceanRequestFailed, DigitalOceanApi> {
   const { ctx, token, record } = input;
   let state = record.state;
@@ -129,8 +132,9 @@ function* workerOf(input: { readonly ctx: SystemCtx; readonly token: string; rea
     }
   }
   const output = record.output === null ? null : yield* run(() => ctx.runAction(records.outputText, { output: record.output! }));
+  const machines = (yield* (yield* DigitalOceanApi).dropletsTagged({ token, tag: record.tag })).length;
   const [pool, name] = record.worker.split("/") as [string, string];
-  return { id: record.worker, pool, name, state, exitCode: record.exitCode, output, createdAt: record.createdAt, endedAt: record.endedAt };
+  return { id: record.worker, pool, name, state, exitCode: record.exitCode, output, machines, createdAt: record.createdAt, endedAt: record.endedAt };
 }
 
 /** Each volume a worker mounts, if the caller may mount it and its share is ready; else why not. */
